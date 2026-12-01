@@ -78,6 +78,9 @@ persistent storage, and check web health and fresh worker/scheduler heartbeats.
 Only the named services in the `bs-ads` Compose project are managed. Caddy,
 MySQL, Docker itself, PM2, and other applications are not restarted or configured.
 
+For the one-time private database proxy setup and its configuration-only cutover,
+see [Database connection](docs/database-proxy.md).
+
 The script blocks overlapping runs and refuses to build tracked or untracked
 source changes outside the server-owned `.deployment/` directory. Logs, database
 backups, and the previous Compose/environment configuration are kept in

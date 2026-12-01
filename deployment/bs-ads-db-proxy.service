@@ -1,0 +1,16 @@
+# Managed by BS Ads database proxy setup.
+[Unit]
+Description=BS Ads MySQL connection proxy
+Requires=bs-ads-db-proxy.socket
+After=bs-ads-db-proxy.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:3306
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+Restart=on-failure
+RestartSec=2

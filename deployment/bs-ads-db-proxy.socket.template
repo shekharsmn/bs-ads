@@ -1,0 +1,13 @@
+# Managed by BS Ads database proxy setup.
+[Unit]
+Description=BS Ads private MySQL listener
+Wants=docker.service
+After=docker.service
+
+[Socket]
+ListenStream=@GATEWAY@:3307
+BindToDevice=@BRIDGE@
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target
