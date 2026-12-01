@@ -85,6 +85,22 @@ class PerformanceCollectionServiceTest extends TestCase
         $this->assertSame(0.0, $metrics['purchases']);
     }
 
+    public function test_google_hierarchy_queries_do_not_request_campaign_only_install_metrics(): void
+    {
+        $collector = app(PerformanceCollectionService::class);
+        $assetGroupQuery = (new \ReflectionMethod($collector, 'googleAssetGroupPerformanceQuery'))
+            ->invoke($collector, '2026-11-01', '2026-11-30');
+        $hierarchyMethod = new \ReflectionMethod($collector, 'googleHierarchyPerformanceQuery');
+        $adGroupQuery = $hierarchyMethod->invoke($collector, '2026-11-01', '2026-11-30', 'ad_group', 'ad_group.status, ad_group.type, ');
+        $adQuery = $hierarchyMethod->invoke($collector, '2026-11-01', '2026-11-30', 'ad_group_ad', 'ad_group_ad.ad.id, ');
+
+        foreach ([$assetGroupQuery, $adGroupQuery, $adQuery] as $query) {
+            $this->assertStringNotContainsString('metrics.biddable_app_install_conversions', $query);
+            $this->assertStringContainsString('metrics.conversions', $query);
+            $this->assertStringContainsString('metrics.conversions_value', $query);
+        }
+    }
+
     public function test_meta_sales_results_use_one_primary_purchase_action_without_alias_double_counting(): void
     {
         $client = Client::create(['name' => 'GRS Fantasy Park', 'slug' => 'grs', 'objective' => 'lead_gen', 'currency' => 'INR']);

@@ -347,7 +347,7 @@ class PerformanceCollectionService
         }
         unset($creative);
 
-        $query = "SELECT campaign.id, asset_group.id, asset_group.name, asset_group.status, asset_group.final_urls, segments.date, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value, metrics.biddable_app_install_conversions FROM asset_group WHERE campaign.advertising_channel_type = 'PERFORMANCE_MAX' AND segments.date BETWEEN '$start' AND '$end'";
+        $query = $this->googleAssetGroupPerformanceQuery($start, $end);
         $groups = [];
         $ads = [];
         $version = $this->mappingVersion($account);
@@ -432,7 +432,7 @@ class PerformanceCollectionService
                 'ad_group_ad.ad.demand_gen_product_ad.logo_image', 'ad_group_ad.ad.demand_gen_product_ad.call_to_action',
             ]).', '
             : '';
-        $query = "SELECT campaign.id, ad_group.id, ad_group.name, {$entityFields}{$creativeFields}segments.date, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value, metrics.biddable_app_install_conversions FROM {$from} WHERE segments.date BETWEEN '$start' AND '$end'";
+        $query = $this->googleHierarchyPerformanceQuery($start, $end, $from, $entityFields.$creativeFields);
         $mappings = ConversionMapping::query()->where('client_id', $account->client_id)->where('platform', 'google')->where('active', true)->get()->keyBy('external_action');
         $version = $this->mappingVersion($account);
         $mapped = [];
@@ -517,6 +517,18 @@ class PerformanceCollectionService
         }
 
         return $rows;
+    }
+
+    private function googleAssetGroupPerformanceQuery(string $start, string $end): string
+    {
+        // Google rejects biddable_app_install_conversions for asset-group and hierarchy queries.
+        // Native install totals remain available from the campaign query; lower levels use mappings.
+        return "SELECT campaign.id, asset_group.id, asset_group.name, asset_group.status, asset_group.final_urls, segments.date, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value FROM asset_group WHERE campaign.advertising_channel_type = 'PERFORMANCE_MAX' AND segments.date BETWEEN '$start' AND '$end'";
+    }
+
+    private function googleHierarchyPerformanceQuery(string $start, string $end, string $from, string $entityFields): string
+    {
+        return "SELECT campaign.id, ad_group.id, ad_group.name, {$entityFields}segments.date, metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions, metrics.conversions_value FROM {$from} WHERE segments.date BETWEEN '$start' AND '$end'";
     }
 
     private function metaHierarchy(AdAccount $account, string $start, string $end): array

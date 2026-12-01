@@ -8,7 +8,7 @@ import { AsyncStateNotice } from '../components/ui/AsyncState'
 import ScopeFilterBar from '../components/ScopeFilterBar'
 import { useAuth } from '../context/AuthContext'
 import { buildAccountAssignmentPayload, hasCompleteAccountAssignments } from '../lib/accountAssignments'
-import { discoveryErrorMessage } from '../lib/connectionErrors'
+import { connectionErrorGuidance, discoveryErrorMessage } from '../lib/connectionErrors'
 import { Page } from './ClientsPage'
 
 const emptyForm = {
@@ -321,7 +321,7 @@ export default function ConnectionsPage() {
       return <section className={`connection-source ${isOpen ? 'open' : ''}`} key={connection.id}>
         <div className="connection-source-row">
           <span className={`connection-platform ${connection.platform}`}><Cable size={15}/></span>
-          <div><strong>{connection.name}</strong><small>{connection.platform === 'google' ? 'Google Ads' : 'Meta Ads'} · {connection.scope === 'agency' ? 'agency access' : connection.client?.name || 'client access'}{connection.last_synced_at ? ` · checked ${new Date(connection.last_synced_at).toLocaleString()}` : ' · not checked yet'}</small>{connection.status === 'error' && <em className="connection-guidance">Access needs attention. Re-authorize if discovery continues to fail.</em>}</div>
+          <div><strong>{connection.name}</strong><small>{connection.platform === 'google' ? 'Google Ads' : 'Meta Ads'} · {connection.scope === 'agency' ? 'agency access' : connection.client?.name || 'client access'}{connection.last_synced_at ? ` · checked ${new Date(connection.last_synced_at).toLocaleString()}` : ' · not checked yet'}</small>{connection.status === 'error' && <em className="connection-guidance">{connectionErrorGuidance(connection)}</em>}</div>
           <span className={`connection-health ${connection.status}`}>{connection.status}</span>
           <span>{connection.ad_accounts_count} assigned</span>
           {user?.role === 'admin' && <div className="connection-row-actions"><button className="connection-manage" onClick={() => isOpen && accounts ? setActiveConnectionId(null) : discover(connection)} disabled={busyConnectionId === connection.id || remove.isPending}>{busyConnectionId === connection.id ? <RefreshCw className="spin" size={14}/> : accounts && isOpen ? <ChevronDown size={14}/> : <Search size={14}/>} {busyConnectionId === connection.id ? 'Discovering…' : isOpen ? 'Close' : 'Accounts'}</button><button className="connection-icon-action" aria-label={`Edit ${connection.name}`} title="Edit connection" onClick={() => openConnectionEditor(connection)} disabled={update.isPending}><Pencil size={14}/></button><button className="connection-icon-action" aria-label={`Reconnect ${connection.name}`} title="Reconnect" onClick={() => reconnect(connection)} disabled={update.isPending}><RotateCcw size={14}/></button><button className="connection-remove" aria-label={`Remove ${connection.name}`} title="Remove connection" onClick={() => setPendingDelete(connection)} disabled={remove.isPending}><Trash2 size={14}/></button></div>}

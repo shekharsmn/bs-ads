@@ -1,7 +1,7 @@
 import { fireEvent, render, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { buildAccountAssignmentPayload, hasCompleteAccountAssignments } from '../lib/accountAssignments'
-import { discoveryErrorMessage } from '../lib/connectionErrors'
+import { connectionErrorGuidance, discoveryErrorMessage } from '../lib/connectionErrors'
 import { ConnectionSetupGuide } from './ConnectionsPage'
 
 describe('connection setup guidance', () => {
@@ -48,6 +48,18 @@ describe('account discovery errors', () => {
     expect(discoveryErrorMessage({ code: 'ECONNABORTED' })).toBe('Account discovery took too long. Please try again.')
     expect(discoveryErrorMessage({ request: {} })).toBe('Could not reach the server during account discovery. Please try again.')
     expect(discoveryErrorMessage({ response: { data: { message: 'Google Ads rejected the account.' } } })).toBe('Google Ads rejected the account.')
+  })
+
+  it('distinguishes reporting-query failures from access failures', () => {
+    expect(connectionErrorGuidance({
+      last_error: 'queryError: PROHIBITED_METRIC_IN_SELECT_OR_WHERE_CLAUSE',
+    })).toBe('Data refresh failed after authorization. Re-authorizing will not fix this reporting-query error.')
+    expect(connectionErrorGuidance({
+      last_error: 'authorizationError: USER_PERMISSION_DENIED',
+    })).toBe('Access needs attention. Re-authorize if account discovery continues to fail.')
+    expect(connectionErrorGuidance({
+      last_error: 'SQLSTATE[42S22]: Column not found',
+    })).toBe('Connection sync failed. Review the latest error before reconnecting.')
   })
 })
 
