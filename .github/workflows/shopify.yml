@@ -26,8 +26,13 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.3'
-          extensions: bcmath, pdo_mysql, pdo_sqlite, mbstring, zip
+          extensions: bcmath, pdo_mysql, pdo_sqlite, mbstring, zip, timezonedb
           coverage: none
+      - name: Prepare Laravel runtime directories
+        run: |
+          mkdir -p bootstrap/cache storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs
+          cp .env.example .env
+        working-directory: backend
       - run: composer install --no-interaction --prefer-dist
         working-directory: backend
       - run: php artisan test
@@ -35,6 +40,9 @@ jobs:
       - run: php vendor/bin/phpunit -c phpunit.mysql.xml
         working-directory: backend
       - run: sudo python3 tests/test_deploy_prod.py
+      - run: python3 tests/test_db_proxy.py
+      - name: Verify database proxy reconnects after MySQL restart
+        run: python3 tests/test_db_proxy_recovery.py
   frontend:
     runs-on: ubuntu-latest
     strategy:

@@ -24,6 +24,10 @@ if name == 'git':
         print(os.environ.get('BRANCH', 'main'))
         sys.exit(int(os.environ.get('DETACHED', '0')))
     elif 'pull' in args:
+        mask = os.umask(0)
+        os.umask(mask)
+        if mask != 0o022:
+            sys.exit('Git pull must create readable application source files')
         if os.environ.get('PULL_ADVANCES'):
             (Path(args[args.index('-C') + 1]) / '.deployment/pulled-fixture').touch()
         if os.environ.get('PULL_DIRTIES'):
@@ -53,13 +57,23 @@ elif name == 'mysqldump':
     sys.exit(int(os.environ.get('FAIL_BACKUP', '0')))
 elif name == 'curl' or name == 'sleep':
     pass
+elif name in ('systemctl', 'ip', 'ss', 'systemd-analyze') and os.environ.get('PROXY_FIXTURE'):
+    if name == 'systemctl' and 'is-active' in args:
+        sys.exit(int(os.environ.get('FAIL_PROXY_HEALTH', '0')))
 elif name == 'docker':
-    if args[0] == 'buildx':
+    if args[:2] == ['network', 'inspect'] and os.environ.get('PROXY_FIXTURE'):
+        print(json.dumps([{'Name': 'bs-ads-private', 'Driver': 'bridge', 'Id': 'abcdef1234567890',
+                           'IPAM': {'Config': [{'Subnet': '172.23.0.0/16', 'Gateway': '172.23.0.1'}]}}]))
+    elif args[0] == 'buildx':
         if args[1] == 'inspect': sys.exit(1)
         if args[1] == 'build': sys.exit(int(os.environ.get('FAIL_BUILD', '0')))
     elif args[0] == 'inspect':
         print('\n'.join(['worker true false healthy'] * len(args[3:])))
     elif args[0] == 'compose':
+        if 'exec' in args and args[-2:] == ['php', 'php'] and os.environ.get('PROXY_FIXTURE'):
+            content = sys.stdin.read()
+            if 'current_user()' in content:
+                sys.exit(int(os.environ.get('FAIL_PROXY_AUTH', '0')))
         if 'config' in args and '--services' in args:
             if not os.environ.get('LEGACY_COMPOSE'):
                 print('worker-shopify')
@@ -105,6 +119,12 @@ class DeploymentTest(unittest.TestCase):
             (self.root / 'deployment' / name).write_text('fixture runtime')
         script = Path(__file__).resolve().parents[1] / 'deploy-prod.sh'
         shutil.copy2(script, self.root / 'deploy-prod.sh')
+        for name in ['setup-db-proxy.sh', 'db_proxy.py', 'bs-ads-db-proxy.socket.template', 'bs-ads-db-proxy.service']:
+            shutil.copy2(script.parent / 'deployment' / name, self.root / 'deployment' / name)
+        self.units = self.root / 'units'
+        self.units.mkdir()
+        setup = self.root / 'deployment/setup-db-proxy.sh'
+        setup.write_text(setup.read_text().replace('/etc/systemd/system', str(self.units)))
         for file in ['compose.yaml', 'runtime.env', 'scraper.env', 'Dockerfile.php', 'Dockerfile.web']:
             (self.state / file).write_text('original-' + file + '\n')
         (self.state / 'deployed-revision').write_text('b' * 40)
@@ -112,7 +132,7 @@ class DeploymentTest(unittest.TestCase):
         (self.root / '.dockerignore').write_text('**/.env\n')
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        for name in ['docker', 'git', 'mysql', 'mysqldump', 'curl', 'sleep', 'systemctl', 'pm2', 'service', 'pkill', 'killall']:
+        for name in ['docker', 'git', 'mysql', 'mysqldump', 'curl', 'sleep', 'systemctl', 'pm2', 'service', 'pkill', 'killall', 'ip', 'ss', 'systemd-analyze']:
             path = self.bin / name
             path.write_text(FAKE)
             path.chmod(0o755)
@@ -132,6 +152,46 @@ class DeploymentTest(unittest.TestCase):
     def matching(self, *words):
         return [call for call in self.calls if all(word in call for word in words)]
 
+    def prepare_proxy(self, **env):
+        return subprocess.run(['bash', str(self.root / 'deployment/setup-db-proxy.sh')],
+                              env={**os.environ, 'PATH': str(self.bin) + ':' + os.environ['PATH'],
+                                   'CALLS': str(self.log), 'PROXY_FIXTURE': '1', **env},
+                              capture_output=True, text=True, timeout=20)
+
+    def test_proxy_setup_restart_and_repeated_setup(self):
+        result = self.prepare_proxy()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.prepare_proxy().returncode, 0)
+        self.assertEqual(self.run_script('restart', PROXY_FIXTURE='1'), 0, self.output)
+        self.assertIn('DB_HOST=172.23.0.1', (self.root / 'backend/.env').read_text())
+        self.assertFalse(self.matching('docker', 'buildx', 'build'))
+        self.assertFalse(self.matching('artisan', 'migrate'))
+        for call in self.matching('systemctl'):
+            self.assertTrue(all(arg.startswith('bs-ads-db-proxy.') for arg in call[2:] if not arg.startswith('-')), call)
+        self.assert_isolated()
+
+    def test_proxy_auth_failure_removes_only_new_proxy_units(self):
+        result = self.prepare_proxy(FAIL_PROXY_AUTH='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(self.units.iterdir()), [])
+        self.assertFalse((self.state / 'db-proxy.json').exists())
+        self.assertEqual((self.root / 'backend/.env').read_text(), 'APP_ENV=production\n')
+
+    def test_proxy_failed_cutover_restores_socket_configuration(self):
+        self.assertEqual(self.prepare_proxy().returncode, 0)
+        self.assertNotEqual(self.run_script('restart', PROXY_FIXTURE='1', FAIL_CACHE='4'), 0)
+        self.assertEqual((self.state / 'runtime.env').read_text(), 'original-runtime.env\n')
+        self.assertEqual((self.state / 'compose.yaml').read_text(), 'original-compose.yaml\n')
+        self.assertEqual((self.root / 'backend/.env').read_text(), 'APP_ENV=production\n')
+        self.assertTrue(self.matching('artisan', 'up'))
+        self.assert_isolated()
+
+    def test_proxy_changed_units_stop_before_maintenance(self):
+        self.assertEqual(self.prepare_proxy().returncode, 0)
+        (self.units / 'bs-ads-db-proxy.socket').write_text('unexpected settings')
+        self.assertNotEqual(self.run_script('restart', PROXY_FIXTURE='1'), 0)
+        self.assertFalse(self.matching('artisan', 'down'))
+
     def assert_isolated(self):
         allowed = {'php', 'web', 'scheduler', 'worker-core', 'worker-audits', 'worker-library', 'worker-analysis', 'scraper', 'worker-shopify', 'worker-collection', 'worker-reports'}
         for call in self.matching('docker', 'compose'):
@@ -145,7 +205,10 @@ class DeploymentTest(unittest.TestCase):
                 self.assertIn('--no-deps', call)
                 self.assertLessEqual({x for x in call[call.index('up') + 1:] if not x.startswith('-')}, allowed)
             self.assertNotIn('down', call[:call.index('artisan')] if 'artisan' in call else call)
-        self.assertFalse(any(call[0] in {'systemctl', 'pm2', 'service', 'pkill', 'killall'} for call in self.calls))
+        self.assertFalse(any(call[0] in {'pm2', 'service', 'pkill', 'killall'} for call in self.calls))
+        for call in self.matching('systemctl'):
+            self.assertIn(call[1], {'daemon-reload', 'enable', 'disable', 'stop', 'is-active', 'is-enabled'})
+            self.assertTrue(all(arg.startswith('bs-ads-db-proxy.') for arg in call[2:] if not arg.startswith('-')), call)
         self.assertFalse(self.matching('docker', 'prune'))
         self.assertNotIn('fixture-token', self.output)
 
