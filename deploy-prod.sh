@@ -18,6 +18,8 @@ SUCCESS=0
 PREVIOUS_APP=("${APP[@]}")
 NEW_WORKERS=()
 QUEUE_LAYOUT_UPGRADE=0
+DB_PROXY=0
+SOURCE_CHANGED=0
 
 usage() {
     printf 'Usage: bash deploy-prod.sh [deploy|restart]\n\n'
@@ -40,6 +42,7 @@ cleanup() {
         install -o 33 -g 33 -m 400 "$RELEASE/runtime.before.env" "$STATE/runtime.env"
         cp "$RELEASE/scraper.before.env" "$STATE/scraper.env"
         cp "$RELEASE/compose.before.yaml" "$COMPOSE"
+        if (( SOURCE_CHANGED )); then cp -p "$RELEASE/source.before.env" "$ROOT/backend/.env"; fi
         if (( MAINTENANCE )); then
             if (( ${#NEW_WORKERS[@]} )); then next stop "${NEW_WORKERS[@]}"; fi
             dc up -d --no-deps --force-recreate "${PREVIOUS_APP[@]}"
@@ -70,6 +73,9 @@ build_image() {
 
 healthy() {
     local ids=() states
+    if (( DB_PROXY )); then
+        systemctl is-active --quiet bs-ads-db-proxy.socket || { echo 'Readiness: BS Ads database proxy socket is stopped.'; return 1; }
+    fi
     mapfile -t ids < <(dc ps -aq "${APP[@]}")
     (( ${#ids[@]} == ${#APP[@]} )) || { echo 'Readiness: expected containers are missing.'; return 1; }
     states=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.State.Running}} {{.State.OOMKilled}}{{if .State.Health}} {{.State.Health.Status}}{{end}}' "${ids[@]}") || return 1
@@ -176,6 +182,11 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [[ -f "$STATE/db-proxy.json" ]]; then
+        step 'Checking the BS Ads private database proxy'
+        bash "$ROOT/deployment/setup-db-proxy.sh" --check || die 'BS Ads database proxy validation failed.'
+        DB_PROXY=1
+    fi
 
     local update_scraper=0 previous=''
     if [[ "$MODE" == deploy ]]; then
@@ -243,25 +254,46 @@ with open(path, 'w') as f:
 PY
     docker compose -p "$PROJECT" -f "$COMPOSE" -f "$RELEASE/override.json" \
         config --no-env-resolution >"$RELEASE/compose.yaml"
+    if (( DB_PROXY )); then
+        next config --no-env-resolution --format json >"$RELEASE/proxy-compose.json"
+        python3 "$ROOT/deployment/db_proxy.py" compose "$RELEASE/proxy-compose.json" "$RELEASE/compose.yaml"
+        cp -p "$ROOT/backend/.env" "$RELEASE/source.before.env"
+        python3 "$ROOT/deployment/db_proxy.py" environment "$ROOT/backend/.env" "$RELEASE/source.next.env"
+    fi
     next config --quiet
     # Never source .env in a shell or print credentials.
     RUNTIME_CHANGED=1
-    install -o 33 -g 33 -m 400 "$ROOT/backend/.env" "$STATE/runtime.env"
-    next run --rm --no-deps -T --user 33:33 php php <<'PHP' >"$RELEASE/scraper.next.env"
+    if (( DB_PROXY )); then
+        install -o 33 -g 33 -m 400 "$RELEASE/source.next.env" "$STATE/runtime.env"
+    else
+        install -o 33 -g 33 -m 400 "$ROOT/backend/.env" "$STATE/runtime.env"
+    fi
+    next run --rm --no-deps -T --user 33:33 -e "BS_ADS_DB_PROXY=$DB_PROXY" php php <<'PHP' >"$RELEASE/scraper.next.env"
 <?php
 require 'vendor/autoload.php';
 $app = require 'bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$database = config('database.connections.mysql');
+$proxy = getenv('BS_ADS_DB_PROXY') === '1';
+$transportValid = $proxy
+    ? empty($database['unix_socket']) && $database['host'] === '172.23.0.1' && (int) $database['port'] === 3307 && empty($database['url'])
+    : ($database['unix_socket'] ?? '') === '/var/run/mysqld/mysqld.sock';
 if (!app()->environment('production') || config('app.debug') ||
     config('database.default') !== 'mysql' ||
     config('database.connections.mysql.database') !== 'bs_ads' ||
     config('database.connections.mysql.username') !== 'bs_ads' ||
-    config('database.connections.mysql.unix_socket') !== '/var/run/mysqld/mysqld.sock' ||
+    !$transportValid ||
     rtrim(config('app.url'), '/') !== 'https://sharkads.brandshark.in') {
     fwrite(STDERR, "Refusing to deploy: expected production settings and dedicated bs_ads database/user.\n");
     exit(1);
 }
 $app->make('encrypter'); // Reject missing or invalid keys before maintenance mode.
+try {
+    Illuminate\Support\Facades\DB::connection()->selectOne('select 1');
+} catch (Throwable $e) {
+    fwrite(STDERR, "Refusing to deploy: database connection preflight failed.\n");
+    exit(1);
+}
 if (config('queue.default') !== 'database' || (int) config('queue.connections.database.retry_after') <= 950) {
     fwrite(STDERR, "Refusing to deploy: database queue retry_after must exceed the 950 second worker timeout.\n");
     exit(1);
@@ -318,6 +350,12 @@ PHP
     while (( SECONDS < deadline )); do
         if healthy; then
             dc ps
+            if (( DB_PROXY )); then
+                # Commit the source configuration only after the new transport is healthy.
+                SOURCE_CHANGED=1
+                cp "$RELEASE/source.next.env" "$ROOT/backend/.env"
+                rm -f "$RELEASE/source.next.env"
+            fi
             if [[ "$MODE" == deploy ]]; then
                 git -C "$ROOT" rev-parse HEAD >"$RELEASE/revision"
                 cp "$RELEASE/revision" "$STATE/deployed-revision.next"

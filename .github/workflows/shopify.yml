@@ -40,6 +40,9 @@ jobs:
       - run: php vendor/bin/phpunit -c phpunit.mysql.xml
         working-directory: backend
       - run: sudo python3 tests/test_deploy_prod.py
+      - run: python3 tests/test_db_proxy.py
+      - name: Verify database proxy reconnects after MySQL restart
+        run: python3 tests/test_db_proxy_recovery.py
   frontend:
     runs-on: ubuntu-latest
     strategy:
