@@ -251,30 +251,7 @@ class PerformanceCollectionService
         $version = $this->mappingVersion($account);
 
         return array_map(function ($row) use ($mappings, $version) {
-            $canonical = $this->emptyCanonicalMetrics();
-            foreach ($row['actions'] ?? [] as $action) {
-                $mapping = $mappings->get($action['action_type'] ?? '');
-                if ($mapping && $mapping->canonical_metric->value !== 'conversion_value') {
-                    $quantity = ((float) ($action['value'] ?? 0)) * (float) $mapping->weight;
-                    $canonical[$mapping->canonical_metric->value] += $quantity;
-                    if (in_array($mapping->canonical_metric->value, ['leads', 'purchases', 'installs'], true)) {
-                        $canonical['conversions'] += $quantity;
-                    }
-                }
-            }
-            foreach ($row['action_values'] ?? [] as $action) {
-                $mapping = $mappings->get($action['action_type'] ?? '');
-                if ($mapping) {
-                    $canonical['conversion_value'] += ((float) ($action['value'] ?? 0)) * (float) $mapping->weight;
-                }
-            }
-            $fallback = $this->metaFallbackMetrics($row);
-            if ($mappings->isEmpty()) {
-                $canonical = $fallback;
-            } elseif ($canonical['installs'] <= 0 && $fallback['installs'] > 0) {
-                $canonical['installs'] = $fallback['installs'];
-                $canonical['conversions'] += $fallback['installs'];
-            }
+            $canonical = $this->metaCanonicalMetrics($row, $mappings);
 
             return [
                 'campaign_external_id' => (string) $row['campaign_id'], 'campaign_name' => $row['campaign_name'] ?? 'Untitled campaign',
@@ -563,30 +540,7 @@ class PerformanceCollectionService
         $version = $this->mappingVersion($account);
 
         return array_map(function (array $row) use ($level, $mappings, $metadata, $version): array {
-            $canonical = $this->emptyCanonicalMetrics();
-            foreach ($row['actions'] ?? [] as $action) {
-                $mapping = $mappings->get($action['action_type'] ?? '');
-                if ($mapping && $mapping->canonical_metric->value !== 'conversion_value') {
-                    $quantity = ((float) ($action['value'] ?? 0)) * (float) $mapping->weight;
-                    $canonical[$mapping->canonical_metric->value] += $quantity;
-                    if (in_array($mapping->canonical_metric->value, ['leads', 'purchases', 'installs'], true)) {
-                        $canonical['conversions'] += $quantity;
-                    }
-                }
-            }
-            foreach ($row['action_values'] ?? [] as $action) {
-                $mapping = $mappings->get($action['action_type'] ?? '');
-                if ($mapping) {
-                    $canonical['conversion_value'] += ((float) ($action['value'] ?? 0)) * (float) $mapping->weight;
-                }
-            }
-            $fallback = $this->metaFallbackMetrics($row);
-            if ($mappings->isEmpty()) {
-                $canonical = $fallback;
-            } elseif ($canonical['installs'] <= 0 && $fallback['installs'] > 0) {
-                $canonical['installs'] = $fallback['installs'];
-                $canonical['conversions'] += $fallback['installs'];
-            }
+            $canonical = $this->metaCanonicalMetrics($row, $mappings);
             $entityId = (string) ($level === 'ad' ? ($row['ad_id'] ?? '') : ($row['adset_id'] ?? ''));
             $entity = $metadata[$entityId] ?? [];
             $base = [
@@ -873,6 +827,7 @@ class PerformanceCollectionService
             'onsite_conversion.lead_grouped',
             'onsite_conversion.lead',
             'onsite_web_lead',
+            'onsite_conversion.messaging_conversation_started_7d',
         ];
         $installTypes = ['omni_app_install', 'mobile_app_install', 'app_install'];
         $isSales = str_contains($objective, 'SALES') || str_contains($objective, 'PURCHASE');
@@ -890,6 +845,40 @@ class PerformanceCollectionService
             'installs' => $installs,
             'conversion_value' => $purchases > 0 ? $this->firstMetaActionValue($actionValues, $purchaseTypes) : 0.0,
         ];
+    }
+
+    private function metaCanonicalMetrics(array $row, $mappings): array
+    {
+        $canonical = $this->emptyCanonicalMetrics();
+        foreach ($row['actions'] ?? [] as $action) {
+            $mapping = $mappings->get($action['action_type'] ?? '');
+            if ($mapping && $mapping->canonical_metric->value !== 'conversion_value') {
+                $quantity = ((float) ($action['value'] ?? 0)) * (float) $mapping->weight;
+                $canonical[$mapping->canonical_metric->value] += $quantity;
+                if (in_array($mapping->canonical_metric->value, ['leads', 'purchases', 'installs'], true)) {
+                    $canonical['conversions'] += $quantity;
+                }
+            }
+        }
+        foreach ($row['action_values'] ?? [] as $action) {
+            $mapping = $mappings->get($action['action_type'] ?? '');
+            if ($mapping) {
+                $canonical['conversion_value'] += ((float) ($action['value'] ?? 0)) * (float) $mapping->weight;
+            }
+        }
+
+        $fallback = $this->metaFallbackMetrics($row);
+        if ($mappings->isEmpty()) {
+            return $fallback;
+        }
+        foreach (['leads', 'installs'] as $result) {
+            if ($canonical[$result] <= 0 && $fallback[$result] > 0) {
+                $canonical[$result] = $fallback[$result];
+                $canonical['conversions'] += $fallback[$result];
+            }
+        }
+
+        return $canonical;
     }
 
     private function googleFallbackMetrics(AdAccount $account, array $metrics): array

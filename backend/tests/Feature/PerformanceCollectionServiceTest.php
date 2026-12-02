@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\Ad;
 use App\Models\AdAccount;
 use App\Models\Client;
+use App\Models\ConversionMapping;
 use App\Models\MetricSnapshot;
 use App\Models\PlatformConnection;
 use App\Services\PerformanceCollectionService;
@@ -178,6 +179,36 @@ class PerformanceCollectionServiceTest extends TestCase
         $this->assertSame('12.000000', $snapshot->conversions);
         $this->assertSame('0.000000', $snapshot->leads);
         $this->assertSame('0.000000', $snapshot->purchases);
+    }
+
+    public function test_meta_whatsapp_conversations_are_canonical_leads_with_or_without_other_mappings(): void
+    {
+        $collector = app(PerformanceCollectionService::class);
+        $row = [
+            'objective' => 'OUTCOME_LEADS',
+            'actions' => [[
+                'action_type' => 'onsite_conversion.messaging_conversation_started_7d',
+                'value' => '6',
+            ]],
+        ];
+
+        $fallback = (new \ReflectionMethod($collector, 'metaCanonicalMetrics'))
+            ->invoke($collector, $row, collect());
+        $this->assertSame(6.0, $fallback['leads']);
+        $this->assertSame(6.0, $fallback['conversions']);
+
+        $unrelatedMappings = collect([
+            new ConversionMapping([
+                'external_action' => 'purchase',
+                'canonical_metric' => 'purchases',
+                'weight' => 1,
+            ]),
+        ])->keyBy('external_action');
+        $mapped = (new \ReflectionMethod($collector, 'metaCanonicalMetrics'))
+            ->invoke($collector, $row, $unrelatedMappings);
+
+        $this->assertSame(6.0, $mapped['leads']);
+        $this->assertSame(6.0, $mapped['conversions']);
     }
 
     public function test_meta_hierarchy_collection_is_idempotent(): void
