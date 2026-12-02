@@ -101,6 +101,14 @@ class PerformanceCollectionServiceTest extends TestCase
         }
     }
 
+    public function test_google_ad_query_selects_the_video_asset_leaf_instead_of_the_prohibited_parent(): void
+    {
+        $source = file_get_contents(app_path('Services/PerformanceCollectionService.php'));
+
+        $this->assertStringContainsString("'ad_group_ad.ad.video_ad.video.asset'", $source);
+        $this->assertStringNotContainsString("'ad_group_ad.ad.video_ad.video'", $source);
+    }
+
     public function test_meta_sales_results_use_one_primary_purchase_action_without_alias_double_counting(): void
     {
         $client = Client::create(['name' => 'GRS Fantasy Park', 'slug' => 'grs', 'objective' => 'lead_gen', 'currency' => 'INR']);

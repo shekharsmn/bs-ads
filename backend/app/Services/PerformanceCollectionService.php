@@ -416,7 +416,7 @@ class PerformanceCollectionService
                 'ad_group_ad.ad.legacy_responsive_display_ad.logo_image', 'ad_group_ad.ad.legacy_responsive_display_ad.square_logo_image',
                 'ad_group_ad.ad.legacy_responsive_display_ad.call_to_action_text',
                 'ad_group_ad.ad.app_ad.mandatory_ad_text', 'ad_group_ad.ad.app_ad.headlines', 'ad_group_ad.ad.app_ad.descriptions',
-                'ad_group_ad.ad.app_ad.images', 'ad_group_ad.ad.app_ad.youtube_videos', 'ad_group_ad.ad.video_ad.video',
+                'ad_group_ad.ad.app_ad.images', 'ad_group_ad.ad.app_ad.youtube_videos', 'ad_group_ad.ad.video_ad.video.asset',
                 'ad_group_ad.ad.demand_gen_multi_asset_ad.marketing_images', 'ad_group_ad.ad.demand_gen_multi_asset_ad.square_marketing_images',
                 'ad_group_ad.ad.demand_gen_multi_asset_ad.portrait_marketing_images', 'ad_group_ad.ad.demand_gen_multi_asset_ad.logo_images',
                 'ad_group_ad.ad.demand_gen_multi_asset_ad.headlines', 'ad_group_ad.ad.demand_gen_multi_asset_ad.descriptions',
