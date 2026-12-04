@@ -11,6 +11,7 @@ use App\Http\Controllers\Api\AlertController;
 use App\Http\Controllers\Api\AlertRuleController;
 use App\Http\Controllers\Api\AuditEventController;
 use App\Http\Controllers\Api\AuthController;
+use App\Http\Controllers\Api\AnalyticsConnectionController;
 use App\Http\Controllers\Api\ClientController;
 use App\Http\Controllers\Api\ClientMagicLinkController;
 use App\Http\Controllers\Api\ClientPortalAccessController;
@@ -137,6 +138,13 @@ Route::middleware(['auth:sanctum', 'active', 'audit.mutations'])->group(function
     Route::patch('/ad-accounts/{account}', [ConnectionController::class, 'updateAccount'])->middleware('role:admin,marketer');
     Route::delete('/ad-accounts/{account}', [ConnectionController::class, 'destroyAccount'])->middleware('role:admin');
     Route::get('/connections/google/redirect', [GoogleOAuthController::class, 'connectionRedirect'])->middleware('role:admin');
+    Route::get('/analytics-connections/google/redirect', [GoogleOAuthController::class, 'analyticsRedirect'])->middleware('role:admin');
+    Route::get('/analytics-connections/oauth-pending', [AnalyticsConnectionController::class, 'pending'])->middleware('role:admin');
+    Route::get('/analytics-connections/oauth-pending/events', [AnalyticsConnectionController::class, 'events'])->middleware('role:admin');
+    Route::get('/analytics-connections', [AnalyticsConnectionController::class, 'index']);
+    Route::post('/analytics-connections', [AnalyticsConnectionController::class, 'store'])->middleware('role:admin');
+    Route::put('/analytics-connections/{analyticsConnection}', [AnalyticsConnectionController::class, 'update'])->middleware('role:admin');
+    Route::delete('/analytics-connections/{analyticsConnection}', [AnalyticsConnectionController::class, 'destroy'])->middleware('role:admin');
 
     Route::get('/performance/accounts', [PerformanceController::class, 'accounts']);
     Route::post('/performance/refresh', [PerformanceController::class, 'refresh']);

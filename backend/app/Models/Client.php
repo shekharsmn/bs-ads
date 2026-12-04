@@ -19,6 +19,7 @@ class Client extends Model
     public function users() { return $this->belongsToMany(User::class)->withTimestamps(); }
     public function connections() { return $this->hasMany(PlatformConnection::class); }
     public function adAccounts() { return $this->hasMany(AdAccount::class); }
+    public function analyticsConnections() { return $this->hasMany(AnalyticsConnection::class); }
     public function alertRules() { return $this->hasMany(AlertRule::class); }
     public function conversionMappings() { return $this->hasMany(ConversionMapping::class); }
     public function incidents() { return $this->hasMany(AlertIncident::class); }

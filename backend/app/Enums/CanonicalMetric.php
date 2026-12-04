@@ -8,6 +8,9 @@ enum CanonicalMetric: string
     case Impressions = 'impressions';
     case Reach = 'reach';
     case Clicks = 'clicks';
+    case PageVisits = 'page_visits';
+    case AddToCarts = 'add_to_carts';
+    case Checkouts = 'checkouts';
     case Conversions = 'conversions';
     case Leads = 'leads';
     case Purchases = 'purchases';

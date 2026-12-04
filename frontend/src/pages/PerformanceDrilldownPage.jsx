@@ -8,6 +8,7 @@ import CreativePerformancePanel, { AdCreativePreview, CreativeVerdictBadge } fro
 import PerformanceMetricsTable from '../components/PerformanceMetricsTable'
 import PerformancePeriodControl from '../components/PerformancePeriodControl'
 import PerformanceTrendChart from '../components/PerformanceTrendChart'
+import PerformanceFunnel from '../components/PerformanceFunnel'
 import { ScopedAlerts, ScopedConnections, ScopedDataHealth, ScopedReports } from '../components/ScopedOperations'
 import { AsyncStateNotice } from '../components/ui/AsyncState'
 import { useAuth } from '../context/AuthContext'
@@ -97,6 +98,7 @@ export default function PerformanceDrilldownPage() {
   const selectedAd = adId && payload?.ad ? { ad: payload.ad, metrics: payload.metrics } : null
   const title = level === 'ad' ? selectedAd?.ad?.name : level === 'group' ? payload?.ad_group?.name : level === 'campaign' ? payload?.campaign?.name : account?.name
   const metrics = level === 'account' ? overview.data?.metrics : payload?.metrics
+  const funnel = level === 'account' ? overview.data?.funnel : payload?.funnel
   const trendColumns = objectiveMetricColumns
   const series = level === 'account' ? overview.data?.series : payload?.series
   const childLabel = level === 'account' ? 'Campaigns' : level === 'campaign' ? (account?.platform === 'meta' ? 'Ad sets' : 'Ad groups') : level === 'group' ? 'Ads' : null
@@ -156,6 +158,7 @@ export default function PerformanceDrilldownPage() {
         <section className="performance-objective-control"><div><strong>Reporting objective</strong><small>Controls result classification and the default performance metrics for this account.</small></div>{['admin', 'marketer'].includes(user?.role) ? <select aria-label="Reporting objective" value={account.reporting_objective || ''} disabled={updateAccountSettings.isPending} onChange={event => updateAccountSettings.mutate({ reporting_objective: event.target.value || null })}><option value="">Inherit client ({reportingObjectiveLabel(account.client?.objective)})</option><option value="lead_gen">Lead generation</option><option value="ecommerce">Ecommerce</option><option value="both">Lead + ecommerce</option><option value="app_installs">App installs</option></select> : <span>{reportingObjectiveLabel(effectiveObjective)}</span>}{updateAccountSettings.isPending && <em>Saving account settings…</em>}{updateAccountSettings.isError && <em className="error">{updateAccountSettings.error?.response?.data?.message || 'Could not update the account settings.'}</em>}</section>
         <section className="performance-target-control"><div><strong>Winning cost targets</strong><small>Verdicts use these business targets first; blank targets use a leave-one-out 90-day peer median.</small></div><div className="performance-target-inputs">{[['leads', 'Target CPL'], ['purchases', 'Target purchase CPA'], ['installs', 'Target CPI']].map(([key, label]) => { const peerMedian = overview.data?.creative_performance?.fallback_targets?.[key]; const configured = account.target_costs?.[key]; return <label key={`${key}-${configured ?? ''}`}><span>{label}</span>{['admin', 'marketer'].includes(user?.role) ? <div><b>{account.currency}</b><input aria-label={label} type="number" min="0.01" step="0.01" placeholder={peerMedian ? String(Number(peerMedian).toFixed(2)) : 'Set target'} defaultValue={configured ?? ''} disabled={updateAccountSettings.isPending} onBlur={event => saveTargetCost(key, event.target.value)}/></div> : <strong>{configured ? formatMoney(configured, account.currency) : 'Using historical fallback'}</strong>}<small className="performance-target-fallback">90-day peer median: {peerMedian ? formatMoney(peerMedian, account.currency) : 'not enough peer history'}</small></label> })}</div></section>
         <section className="performance-kpis">{objectiveMetricColumns.map(column => <div key={column.key}><span>{column.label}</span><strong>{column.format(metrics?.[column.key], account?.currency)}</strong></div>)}</section>
+        <PerformanceFunnel funnel={funnel} currency={account?.currency}/>
         <PerformanceTrendChart series={series} currency={account?.currency} columns={trendColumns} ariaLabel="Account daily performance trend"/>
         <section className="performance-children"><div className="performance-section-head"><div><h2>{childLabel}</h2><p>{`Select ${childNoun === 'ad set' ? 'an' : 'a'} ${childNoun} to inspect the next level.`}</p></div><CampaignColumnConfigurator columnKeys={campaignColumns.keys} onChange={campaignColumns.setKeys} onReset={campaignColumns.reset}/></div><PerformanceMetricsTable label={childLabel.slice(0, -1)} rows={rows} currency={account?.currency} onOpen={openChild} platformLabel={platformLabel} metricColumns={campaignMetricColumns}/></section>
         <CreativePerformancePanel data={overview.data?.creative_performance} clientId={clientId} accountId={account.id} query={queryString}/>
@@ -167,6 +170,7 @@ export default function PerformanceDrilldownPage() {
     </div> : <>
       <AsyncStateNotice queries={activeQueries}/>
       {level !== 'account' && <section className="performance-kpis">{objectiveMetricColumns.map(column => <div key={column.key}><span>{column.label}</span><strong>{column.format(metrics?.[column.key], account?.currency)}</strong></div>)}</section>}
+      {level !== 'account' && <PerformanceFunnel funnel={funnel} currency={account?.currency}/>}
       {level !== 'account' && <PerformanceTrendChart series={series} currency={account?.currency} columns={trendColumns} ariaLabel={`${level === 'campaign' ? 'Campaign' : level === 'group' ? groupLabel : 'Ad'} daily performance trend`}/>}
       {level !== 'account' && level !== 'ad' && <section className="performance-children"><div className="performance-section-head"><div><h2>{childLabel}</h2><p>{level === 'group' ? 'Select an ad to inspect its performance.' : `Select ${childNoun === 'ad set' ? 'an' : 'a'} ${childNoun} to inspect the next level.`}</p></div><button onClick={() => navigate(-1)}><ArrowLeft size={14}/> Back</button></div><PerformanceMetricsTable label={childLabel.slice(0, -1)} rows={rows} currency={account?.currency} onOpen={openChild} platformLabel={platformLabel} metricColumns={campaignMetricColumns}/></section>}
     </>}

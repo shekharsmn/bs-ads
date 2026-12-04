@@ -5,6 +5,7 @@ import { api } from '../api/client'
 import PerformanceMetricsTable from '../components/PerformanceMetricsTable'
 import PerformancePeriodControl from '../components/PerformancePeriodControl'
 import PerformanceTrendChart from '../components/PerformanceTrendChart'
+import PerformanceFunnel from '../components/PerformanceFunnel'
 import CreativePerformancePanel, { AdCreativePreview, CreativeVerdictBadge } from '../components/CreativePerformancePanel'
 import { AsyncStateNotice } from '../components/ui/AsyncState'
 import { useAuth } from '../context/AuthContext'
@@ -40,6 +41,7 @@ export default function ClientPortalDrilldownPage({ preview = false }) {
     <nav className="performance-breadcrumbs"><Link to={`${clientBase}/${clientId}`}>Performance</Link><span>/</span><Link to={`${clientBase}/${clientId}/accounts/${accountId}?${query}`}>{account?.name || 'Account'}</Link>{payload?.campaign && <><span>/</span><span>{payload.campaign.name}</span></>}{payload?.ad_group && <><span>/</span><span>{payload.ad_group.name}</span></>}{payload?.ad && <><span>/</span><strong>{payload.ad.name}</strong></>}</nav>
     <header className="portal-page-head"><div><p>{level === 'account' ? account?.visibility_mode === 'selected_campaigns' ? 'Selected campaigns' : 'Full account' : `${level} performance`}</p><h1>{title || 'Loading performance…'}</h1><span>{dates.start_date} — {dates.end_date} · {account?.timezone}</span></div><div className="portal-actions"><a href={exportUrl('pdf')}><Download size={14}/>PDF report</a><a href={exportUrl('xlsx')}><Download size={14}/>Excel table</a><a href={exportUrl('csv')}><Download size={14}/>CSV table</a><PerformancePeriodControl range={range} startDate={dates.start_date} endDate={dates.end_date} timezone={account?.timezone} onChange={updatePeriod}/></div></header>
     <section className="performance-kpis">{columns.map(column => <div key={column.key}><span>{column.label}</span><strong>{column.format(metrics?.[column.key], account?.currency)}</strong></div>)}</section>
+    <PerformanceFunnel funnel={payload?.funnel} currency={account?.currency}/>
     <PerformanceTrendChart series={series || []} currency={account?.currency} columns={columns}/>
     {level !== 'ad' && <section className="performance-children"><div className="performance-section-head"><div><h2>{childLabel}</h2><p>Open a row to inspect the next permitted level.</p></div>{level !== 'account' && <button onClick={() => navigate(-1)}><ArrowLeft size={14}/>Back</button>}</div><PerformanceMetricsTable label={childLabel.slice(0, -1)} rows={rows} currency={account?.currency} onOpen={openChild} metricColumns={columns}/></section>}
     {level === 'account' && <CreativePerformancePanel data={overview.data?.creative_performance} clientId={clientId} accountId={accountId} query={query} portalBase={clientBase}/>}

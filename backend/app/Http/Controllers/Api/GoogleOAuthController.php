@@ -49,6 +49,20 @@ class GoogleOAuthController extends Controller
         ]);
     }
 
+    public function analyticsRedirect(Request $request)
+    {
+        $data = $request->validate([
+            'client_id' => 'required|integer|exists:clients,id',
+            'connection_id' => 'nullable|integer|exists:analytics_connections,id',
+        ]);
+
+        return $this->startOAuth($request->user()->id, [
+            'purpose' => 'analytics_connection',
+            'client_id' => (int) $data['client_id'],
+            'connection_id' => isset($data['connection_id']) ? (int) $data['connection_id'] : null,
+        ]);
+    }
+
     public function callback(Request $request)
     {
         $state = (string) $request->query('state', '');
@@ -108,6 +122,34 @@ class GoogleOAuthController extends Controller
             return redirect()->away(
                 $completionUrl.'?error='.urlencode('No refresh token returned. Revoke app access in Google Account and try again with prompt=consent.')
             );
+        }
+
+        if (is_array($pendingState) && ($pendingState['purpose'] ?? null) === 'analytics_connection') {
+            $user = User::find($userId);
+            if (! $user?->isAdmin()) {
+                return redirect()->away($completionUrl.'?error='.urlencode('Your admin access is no longer active.'));
+            }
+            $summary = Http::withToken((string) ($body['access_token'] ?? ''))->timeout(20)
+                ->get('https://analyticsadmin.googleapis.com/v1beta/accountSummaries', ['pageSize' => 200]);
+            if (! $summary->successful()) {
+                return $this->oauthFailure($completionUrl, 'Google Analytics properties could not be discovered.', ['status' => $summary->status()]);
+            }
+            $properties = collect($summary->json('accountSummaries', []))->flatMap(fn (array $account) =>
+                collect($account['propertySummaries'] ?? [])->map(fn (array $property) => [
+                    'property_id' => str_replace('properties/', '', (string) ($property['property'] ?? '')),
+                    'name' => $property['displayName'] ?? 'Untitled property',
+                    'account_name' => $account['displayName'] ?? null,
+                ])
+            )->filter(fn (array $property) => $property['property_id'] !== '')->values()->all();
+            Cache::put('analytics_oauth_pending:'.$userId, [
+                'refresh_token' => $refreshToken,
+                'access_token' => $body['access_token'] ?? null,
+                'client_id' => $pendingState['client_id'],
+                'connection_id' => $pendingState['connection_id'] ?? null,
+                'properties' => $properties,
+            ], now()->addMinutes(20));
+
+            return redirect()->away($completionUrl.'?connected=analytics');
         }
 
         if (is_array($pendingState) && ($pendingState['purpose'] ?? null) === 'platform_connection') {
@@ -179,7 +221,9 @@ class GoogleOAuthController extends Controller
             'client_id' => config('google_ads.client_id'),
             'redirect_uri' => config('google_ads.oauth_redirect_uri'),
             'response_type' => 'code',
-            'scope' => 'https://www.googleapis.com/auth/adwords',
+            'scope' => ($context['purpose'] ?? null) === 'analytics_connection'
+                ? 'https://www.googleapis.com/auth/analytics.readonly'
+                : 'https://www.googleapis.com/auth/adwords',
             'access_type' => 'offline',
             'prompt' => 'consent',
             'state' => $state,
@@ -191,6 +235,9 @@ class GoogleOAuthController extends Controller
     private function completionUrl(mixed $pendingState): string
     {
         if (is_array($pendingState) && ($pendingState['purpose'] ?? null) === 'platform_connection') {
+            return rtrim(config('services.google_workspace.frontend_url'), '/').'/connections';
+        }
+        if (is_array($pendingState) && ($pendingState['purpose'] ?? null) === 'analytics_connection') {
             return rtrim(config('services.google_workspace.frontend_url'), '/').'/connections';
         }
 

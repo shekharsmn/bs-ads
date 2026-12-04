@@ -17,6 +17,8 @@ class PerformanceReadService
 {
     private const SUM_COLUMNS = ['spend', 'impressions', 'reach', 'clicks', 'conversions', 'leads', 'purchases', 'installs', 'conversion_value'];
 
+    private const FUNNEL_COLUMNS = ['link_clicks', 'page_visits', 'add_to_carts', 'checkouts', 'funnel_leads', 'funnel_purchases'];
+
     public function __construct(
         private readonly PerformanceObjectiveClassifier $objectives,
         private readonly CreativePerformanceService $creatives,
@@ -118,6 +120,7 @@ class PerformanceReadService
             'reporting_dates' => ['start' => $start, 'end' => $end],
             'freshness_timestamp' => $summaryRow?->freshness ? CarbonImmutable::parse($summaryRow->freshness)->toIso8601String() : null,
             'metrics' => $summaryRow ? $this->metrics($this->rowTotals($summaryRow)) : $this->metrics([]),
+            'funnel' => $this->funnel($account, $summaryRow),
             'series' => $seriesRows->map(fn ($row) => [
                 'date' => CarbonImmutable::parse($row->metric_date)->toDateString(),
                 'metrics' => $this->metrics($this->rowTotals($row)),
@@ -142,6 +145,7 @@ class PerformanceReadService
             'reporting_dates' => ['start' => $start, 'end' => $end],
             'freshness_timestamp' => $summaryRow?->freshness ? CarbonImmutable::parse($summaryRow->freshness)->toIso8601String() : null,
             'metrics' => $summaryRow ? $this->metrics($this->rowTotals($summaryRow)) : $this->metrics([]),
+            'funnel' => $this->funnel($account, $summaryRow),
             'series' => $seriesRows->map(fn ($row) => [
                 'date' => CarbonImmutable::parse($row->metric_date)->toDateString(),
                 'metrics' => $this->metrics($this->rowTotals($row)),
@@ -261,6 +265,7 @@ class PerformanceReadService
         return ['campaigns' => $rows->map(fn ($row) => [
             'campaign' => $models->get($row->campaign_id),
             'metrics' => $this->metrics($this->rowTotals($row)),
+            'funnel' => $this->funnel($account, $row),
         ])->filter(fn ($row) => $row['campaign'])->sortByDesc('metrics.spend')->values()];
     }
 
@@ -273,10 +278,12 @@ class PerformanceReadService
         return [
             'campaign' => $campaign,
             'metrics' => $this->entityMetrics($account->id, 'campaign', 'campaign_id', $campaign->id, $start, $end),
+            'funnel' => $this->entityFunnel($account, 'campaign', 'campaign_id', $campaign->id, $start, $end),
             'series' => $this->entitySeries($account->id, 'campaign', 'campaign_id', $campaign->id, $start, $end),
             'ad_groups' => $rows->map(fn ($row) => [
                 'ad_group' => $models->get($row->ad_group_id),
                 'metrics' => $this->metrics($this->rowTotals($row)),
+                'funnel' => $this->funnel($account, $row),
             ])->filter(fn ($row) => $row['ad_group'])->sortByDesc('metrics.spend')->values(),
         ];
     }
@@ -295,10 +302,12 @@ class PerformanceReadService
             'campaign' => $campaign,
             'ad_group' => $adGroup,
             'metrics' => $this->entityMetrics($account->id, 'ad_group', 'ad_group_id', $adGroup->id, $start, $end),
+            'funnel' => $this->entityFunnel($account, 'ad_group', 'ad_group_id', $adGroup->id, $start, $end),
             'series' => $this->entitySeries($account->id, 'ad_group', 'ad_group_id', $adGroup->id, $start, $end),
             'ads' => $rows->map(fn ($row) => [
                 'ad' => $models->get($row->ad_id),
                 'metrics' => $this->metrics($this->rowTotals($row)),
+                'funnel' => $this->funnel($account, $row),
                 'verdict' => $verdicts->get($row->ad_id)['verdict'] ?? null,
             ])->filter(fn ($row) => $row['ad'])->sortByDesc('metrics.spend')->values(),
         ];
@@ -311,6 +320,7 @@ class PerformanceReadService
             'ad_group' => $adGroup,
             'ad' => $ad,
             'metrics' => $this->entityMetrics($account->id, 'ad', 'ad_id', $ad->id, $start, $end),
+            'funnel' => $this->entityFunnel($account, 'ad', 'ad_id', $ad->id, $start, $end),
             'series' => $this->entitySeries($account->id, 'ad', 'ad_id', $ad->id, $start, $end),
             'verdict' => $this->creatives->verdictFor($account, $ad, $start, $end),
         ];
@@ -335,6 +345,13 @@ class PerformanceReadService
             ])->values()->all();
     }
 
+    private function entityFunnel(AdAccount $account, string $scope, string $column, int $id, string $start, string $end): array
+    {
+        $row = $this->aggregate($account->id, $scope, $start, $end)->where("metric_snapshots.{$column}", $id)->first();
+
+        return $this->funnel($account, $row);
+    }
+
     private function aggregate(int $accountId, string $scope, string $start, string $end, array $groups = []): Builder
     {
         $query = DB::table('metric_snapshots')->where('ad_account_id', $accountId)->where('scope', $scope)
@@ -343,6 +360,12 @@ class PerformanceReadService
         foreach (self::SUM_COLUMNS as $column) {
             $query->selectRaw("SUM({$column}) as {$column}");
         }
+        foreach (self::FUNNEL_COLUMNS as $column) {
+            $query->selectRaw("SUM({$column}) as {$column}");
+        }
+        $query->selectRaw('MAX(funnel_source) as funnel_source')
+            ->selectRaw('COUNT(DISTINCT funnel_source) as funnel_source_count')
+            ->selectRaw('MAX(funnel_diagnostics) as funnel_diagnostics');
 
         return $groups ? $query->groupBy($groups) : $query;
     }
@@ -392,9 +415,79 @@ class PerformanceReadService
         return $metrics;
     }
 
+    private function funnel(AdAccount $account, ?object $row): array
+    {
+        $objective = $account->effective_reporting_objective;
+        if ($objective === 'app_installs') {
+            return ['objective' => $objective, 'available' => false, 'modes' => [], 'warnings' => ['Web funnel is not applicable to app-install accounts.']];
+        }
+
+        $spend = (float) ($row->spend ?? 0);
+        $impressions = (float) ($row->impressions ?? 0);
+        $clicks = $row && $row->link_clicks !== null ? (float) $row->link_clicks : (float) ($row->clicks ?? 0);
+        $values = [
+            'impressions' => $impressions,
+            'clicks' => $clicks,
+            'page_visits' => $row?->page_visits !== null ? (float) $row->page_visits : null,
+            'add_to_carts' => $row?->add_to_carts !== null ? (float) $row->add_to_carts : null,
+            'checkouts' => $row?->checkouts !== null ? (float) $row->checkouts : null,
+            'leads' => $row?->funnel_leads !== null ? (float) $row->funnel_leads : null,
+            'purchases' => $row?->funnel_purchases !== null ? (float) $row->funnel_purchases : null,
+        ];
+        $source = (string) ($row->funnel_source ?? ($account->platform->value === 'meta' ? 'meta_ads' : 'google_ads'));
+        $warnings = [];
+        if ((int) ($row->funnel_source_count ?? 0) > 1) {
+            $warnings[] = 'This period contains funnel data from more than one source.';
+            $source = 'mixed';
+        }
+        $diagnostics = json_decode((string) ($row->funnel_diagnostics ?? ''), true) ?: [];
+        if ($diagnostics['approximated_clicks'] ?? false) {
+            $warnings[] = 'Link clicks were unavailable, so total clicks are shown as an approximation.';
+        }
+        if ($diagnostics['timezone_mismatch'] ?? false) {
+            $warnings[] = 'GA4 and the ad account use different reporting timezones.';
+        }
+        $modes = [];
+        if (in_array($objective, ['ecommerce', 'both'], true)) {
+            $modes['ecommerce'] = $this->funnelMode($values, ['impressions', 'clicks', 'page_visits', 'add_to_carts', 'checkouts', 'purchases'], $spend);
+        }
+        if (in_array($objective, ['lead_gen', 'both'], true)) {
+            $modes['leads'] = $this->funnelMode($values, ['impressions', 'clicks', 'page_visits', 'leads'], $spend);
+        }
+
+        return [
+            'objective' => $objective, 'available' => (bool) $row, 'source' => $source,
+            'source_label' => match ($source) { 'meta_ads' => 'Meta attributed', 'ga4' => 'GA4 sessions and events', 'mixed' => 'Mixed sources', default => 'Google Ads' },
+            'cpm' => MetricCalculator::divide($spend * 1000, $impressions),
+            'ctr' => MetricCalculator::divide($clicks * 100, $impressions),
+            'modes' => $modes, 'warnings' => $warnings,
+        ];
+    }
+
+    private function funnelMode(array $values, array $keys, float $spend): array
+    {
+        $labels = ['impressions' => 'Impressions', 'clicks' => 'Link clicks', 'page_visits' => 'Page visits', 'add_to_carts' => 'Add to cart', 'checkouts' => 'Checkout', 'purchases' => 'Purchases', 'leads' => 'Leads'];
+        $previous = null;
+        $stages = [];
+        foreach ($keys as $key) {
+            $value = $values[$key];
+            $rate = $previous !== null && $value !== null ? MetricCalculator::divide($value * 100, $previous) : null;
+            $stages[] = [
+                'key' => $key, 'label' => $labels[$key], 'value' => $value, 'available' => $value !== null,
+                'rate_from_previous' => $rate,
+                'dropoff' => $previous !== null && $value !== null ? max(0, $previous - $value) : null,
+                'over_attributed' => $previous !== null && $value !== null && $value > $previous,
+                'cost_per' => $value !== null ? MetricCalculator::divide($spend, $value) : null,
+            ];
+            $previous = $value;
+        }
+
+        return ['stages' => $stages];
+    }
+
     private function accountPayload(AdAccount $account): array
     {
-        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'reporting_objective', 'effective_reporting_objective', 'target_costs']) + [
+        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'reporting_objective', 'effective_reporting_objective', 'target_costs', 'analytics_connection_id']) + [
             'client' => $account->client?->only(['id', 'name', 'objective']),
         ];
     }

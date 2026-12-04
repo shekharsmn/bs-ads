@@ -13,6 +13,8 @@ use Carbon\CarbonImmutable;
 use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsStreamRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Throwable;
 
 class PerformanceCollectionService
 {
@@ -23,9 +25,11 @@ class PerformanceCollectionService
     /** Rich Meta creative expansions can exceed Graph's response-size limit at the normal page size. */
     private const META_CREATIVE_PAGE_SIZE = 50;
 
+    public function __construct(private readonly GoogleAnalyticsFunnelService $analytics) {}
+
     public function collect(AdAccount $account, ?string $start = null, ?string $end = null): void
     {
-        $account->loadMissing(['connection', 'client']);
+        $account->loadMissing(['connection', 'client', 'analyticsConnection']);
         $end ??= now($account->timezone)->subDay()->toDateString();
         $windowDays = $account->last_collected_at ? self::INCREMENTAL_COLLECTION_DAYS : self::INITIAL_COLLECTION_DAYS;
         $start ??= CarbonImmutable::parse($end, $account->timezone)->subDays($windowDays - 1)->toDateString();
@@ -114,7 +118,15 @@ class PerformanceCollectionService
                 ]);
                 $metricRows[] = $payload;
                 foreach ($row['metrics'] as $key => $value) {
-                    $accountByDate[$row['date']][$key] = ($accountByDate[$row['date']][$key] ?? 0) + $value;
+                    if (in_array($key, ['funnel_source', 'funnel_diagnostics'], true)) {
+                        $accountByDate[$row['date']][$key] = $value;
+                        continue;
+                    }
+                    if ($value === null) {
+                        $accountByDate[$row['date']][$key] ??= null;
+                        continue;
+                    }
+                    $accountByDate[$row['date']][$key] = (float) ($accountByDate[$row['date']][$key] ?? 0) + (float) $value;
                 }
                 $accountByDate[$row['date']]['mapping_version'] = max($accountByDate[$row['date']]['mapping_version'] ?? 1, $row['mapping_version']);
             }
@@ -157,12 +169,24 @@ class PerformanceCollectionService
             foreach (array_chunk($metricRows, 500) as $chunk) {
                 MetricSnapshot::upsert($chunk, ['ad_account_id', 'scope_key', 'metric_date'], [
                     'campaign_id', 'ad_group_id', 'ad_id', 'scope', 'currency', 'spend', 'impressions', 'reach', 'clicks', 'conversions',
-                    'leads', 'purchases', 'installs', 'conversion_value', 'mapping_version', 'collected_at', 'updated_at',
+                    'link_clicks', 'page_visits', 'add_to_carts', 'checkouts', 'funnel_leads', 'funnel_purchases', 'leads', 'purchases', 'installs', 'conversion_value',
+                    'funnel_source', 'funnel_diagnostics', 'mapping_version', 'collected_at', 'updated_at',
                 ]);
             }
             $account->update(['last_collected_at' => $now, 'last_error' => null]);
             $account->connection->update(['status' => 'healthy', 'last_synced_at' => $now, 'last_healthy_at' => $now, 'last_error' => null]);
         });
+        if ($account->platform === Platform::Google && $account->analyticsConnection) {
+            try {
+                $this->analytics->collect($account, $start, $end);
+            } catch (Throwable $error) {
+                $account->analyticsConnection->update(['status' => 'error', 'last_synced_at' => now(), 'last_error' => $error->getMessage()]);
+                Log::warning('Google Analytics funnel collection failed.', [
+                    'ad_account_id' => $account->id, 'analytics_connection_id' => $account->analytics_connection_id,
+                    'exception' => $error::class, 'message' => $error->getMessage(),
+                ]);
+            }
+        }
     }
 
     private function google(AdAccount $account, string $start, string $end): array
@@ -175,29 +199,28 @@ class PerformanceCollectionService
         $mappings = ConversionMapping::query()->where('client_id', $account->client_id)->where('platform', 'google')->where('active', true)->get()->keyBy('external_action');
         $version = $this->mappingVersion($account);
         $mapped = [];
-        if ($mappings->isNotEmpty()) {
-            $conversionQuery = "SELECT campaign.id, segments.date, segments.conversion_action_name, metrics.conversions, metrics.conversions_value FROM campaign WHERE segments.date BETWEEN '$start' AND '$end' AND metrics.conversions > 0";
-            foreach ($service->searchStream(SearchGoogleAdsStreamRequest::build($account->external_id, $conversionQuery), ['timeoutMillis' => 45000])->readAll() as $conversionChunk) {
-                foreach ($conversionChunk->getResults() as $conversionRow) {
+        $conversionQuery = "SELECT campaign.id, segments.date, segments.conversion_action_name, segments.conversion_action_category, metrics.conversions, metrics.conversions_value FROM campaign WHERE segments.date BETWEEN '$start' AND '$end' AND metrics.conversions > 0";
+        foreach ($service->searchStream(SearchGoogleAdsStreamRequest::build($account->external_id, $conversionQuery), ['timeoutMillis' => 45000])->readAll() as $conversionChunk) {
+            foreach ($conversionChunk->getResults() as $conversionRow) {
                     $campaignSlice = json_decode($conversionRow->getCampaign()->serializeToJsonString(), true, 512, JSON_BIGINT_AS_STRING) ?: [];
                     $metricSlice = json_decode($conversionRow->getMetrics()->serializeToJsonString(), true) ?: [];
                     $segmentSlice = json_decode($conversionRow->getSegments()->serializeToJsonString(), true) ?: [];
                     $mapping = $mappings->get($segmentSlice['conversionActionName'] ?? '');
-                    if (! $mapping) {
+                    $target = $mapping?->canonical_metric?->value ?? $this->googleFunnelTarget($segmentSlice['conversionActionCategory'] ?? null);
+                    if (! $target) {
                         continue;
                     }
                     $key = ($campaignSlice['id'] ?? '').'|'.($segmentSlice['date'] ?? '');
                     $mapped[$key] ??= $this->emptyCanonicalMetrics();
-                    $quantity = ((float) ($metricSlice['conversions'] ?? 0)) * (float) $mapping->weight;
-                    $target = $mapping->canonical_metric->value;
+                    $weight = (float) ($mapping?->weight ?? 1);
+                    $quantity = ((float) ($metricSlice['conversions'] ?? 0)) * $weight;
                     if ($target !== 'conversion_value') {
                         $mapped[$key][$target] += $quantity;
                     }
                     if (in_array($target, ['conversions', 'leads', 'purchases', 'installs'], true)) {
                         $mapped[$key]['conversions'] += $target === 'conversions' ? 0 : $quantity;
                     }
-                    $mapped[$key]['conversion_value'] += ((float) ($metricSlice['conversionsValue'] ?? 0)) * (float) $mapping->weight;
-                }
+                    $mapped[$key]['conversion_value'] += ((float) ($metricSlice['conversionsValue'] ?? 0)) * $weight;
             }
         }
         $rows = [];
@@ -219,8 +242,11 @@ class PerformanceCollectionService
                     'metrics' => [
                         'spend' => ((float) ($metrics['costMicros'] ?? 0)) / 1_000_000,
                         'impressions' => (int) ($metrics['impressions'] ?? 0), 'reach' => 0,
-                        'clicks' => (int) ($metrics['clicks'] ?? 0),
+                        'clicks' => (int) ($metrics['clicks'] ?? 0), 'link_clicks' => (int) ($metrics['clicks'] ?? 0),
+                        'page_visits' => null, 'add_to_carts' => null, 'checkouts' => null,
+                        'funnel_source' => 'google_ads', 'funnel_diagnostics' => null,
                         ...$canonical,
+                        'funnel_leads' => $canonical['leads'], 'funnel_purchases' => $canonical['purchases'],
                     ],
                 ];
             }
@@ -236,7 +262,7 @@ class PerformanceCollectionService
         $response = Http::connectTimeout(10)->timeout(45)->get($url, [
             'access_token' => $credentials['access_token'], 'level' => 'campaign', 'time_increment' => 1,
             'time_range' => json_encode(['since' => $start, 'until' => $end]),
-            'fields' => 'campaign_id,campaign_name,objective,spend,impressions,reach,clicks,actions,action_values,date_start,date_stop',
+            'fields' => 'campaign_id,campaign_name,objective,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,date_start,date_stop',
             'use_unified_attribution_setting' => true,
             'limit' => 500,
         ]);
@@ -252,12 +278,13 @@ class PerformanceCollectionService
 
         return array_map(function ($row) use ($mappings, $version) {
             $canonical = $this->metaCanonicalMetrics($row, $mappings);
+            $funnel = $this->metaFunnelMetrics($row);
 
             return [
                 'campaign_external_id' => (string) $row['campaign_id'], 'campaign_name' => $row['campaign_name'] ?? 'Untitled campaign',
                 'campaign_status' => 'ACTIVE', 'campaign_type' => $row['objective'] ?? null, 'daily_budget' => null,
                 'date' => $row['date_start'], 'mapping_version' => $version,
-                'metrics' => array_merge(['spend' => (float) ($row['spend'] ?? 0), 'impressions' => (int) ($row['impressions'] ?? 0), 'reach' => (int) ($row['reach'] ?? 0), 'clicks' => (int) ($row['clicks'] ?? 0)], $canonical),
+                'metrics' => array_merge(['spend' => (float) ($row['spend'] ?? 0), 'impressions' => (int) ($row['impressions'] ?? 0), 'reach' => (int) ($row['reach'] ?? 0), 'clicks' => (int) ($row['clicks'] ?? 0)], $funnel, $canonical),
             ];
         }, $data);
     }
@@ -342,7 +369,10 @@ class PerformanceCollectionService
                 $metricPayload = [
                     'spend' => ((float) ($metrics['costMicros'] ?? 0)) / 1_000_000,
                     'impressions' => (int) ($metrics['impressions'] ?? 0), 'reach' => 0,
-                    'clicks' => (int) ($metrics['clicks'] ?? 0), ...$canonical,
+                    'clicks' => (int) ($metrics['clicks'] ?? 0), 'link_clicks' => (int) ($metrics['clicks'] ?? 0),
+                    'page_visits' => null, 'add_to_carts' => null, 'checkouts' => null,
+                    'funnel_source' => 'google_ads', 'funnel_diagnostics' => null, ...$canonical,
+                    'funnel_leads' => $canonical['leads'], 'funnel_purchases' => $canonical['purchases'],
                 ];
                 $base = [
                     'campaign_external_id' => (string) ($campaign['id'] ?? ''),
@@ -413,31 +443,30 @@ class PerformanceCollectionService
         $mappings = ConversionMapping::query()->where('client_id', $account->client_id)->where('platform', 'google')->where('active', true)->get()->keyBy('external_action');
         $version = $this->mappingVersion($account);
         $mapped = [];
-        if ($mappings->isNotEmpty()) {
-            $conversionQuery = 'SELECT campaign.id, ad_group.id, '.($level === 'ad' ? 'ad_group_ad.ad.id, ' : '')."segments.date, segments.conversion_action_name, metrics.conversions, metrics.conversions_value FROM {$from} WHERE segments.date BETWEEN '$start' AND '$end' AND metrics.conversions > 0";
-            foreach ($service->searchStream(SearchGoogleAdsStreamRequest::build($account->external_id, $conversionQuery), ['timeoutMillis' => 45000])->readAll() as $chunk) {
-                foreach ($chunk->getResults() as $row) {
+        $conversionQuery = 'SELECT campaign.id, ad_group.id, '.($level === 'ad' ? 'ad_group_ad.ad.id, ' : '')."segments.date, segments.conversion_action_name, segments.conversion_action_category, metrics.conversions, metrics.conversions_value FROM {$from} WHERE segments.date BETWEEN '$start' AND '$end' AND metrics.conversions > 0";
+        foreach ($service->searchStream(SearchGoogleAdsStreamRequest::build($account->external_id, $conversionQuery), ['timeoutMillis' => 45000])->readAll() as $chunk) {
+            foreach ($chunk->getResults() as $row) {
                     $campaign = json_decode($row->getCampaign()->serializeToJsonString(), true, 512, JSON_BIGINT_AS_STRING) ?: [];
                     $group = json_decode($row->getAdGroup()->serializeToJsonString(), true, 512, JSON_BIGINT_AS_STRING) ?: [];
                     $ad = $level === 'ad' ? (json_decode($row->getAdGroupAd()->getAd()->serializeToJsonString(), true, 512, JSON_BIGINT_AS_STRING) ?: []) : [];
                     $metrics = json_decode($row->getMetrics()->serializeToJsonString(), true) ?: [];
                     $segments = json_decode($row->getSegments()->serializeToJsonString(), true) ?: [];
                     $mapping = $mappings->get($segments['conversionActionName'] ?? '');
-                    if (! $mapping) {
+                    $target = $mapping?->canonical_metric?->value ?? $this->googleFunnelTarget($segments['conversionActionCategory'] ?? null);
+                    if (! $target) {
                         continue;
                     }
                     $key = implode('|', array_filter([(string) ($campaign['id'] ?? ''), (string) ($group['id'] ?? ''), $level === 'ad' ? (string) ($ad['id'] ?? '') : null, $segments['date'] ?? ''], fn ($value) => $value !== null));
                     $mapped[$key] ??= $this->emptyCanonicalMetrics();
-                    $quantity = ((float) ($metrics['conversions'] ?? 0)) * (float) $mapping->weight;
-                    $target = $mapping->canonical_metric->value;
+                    $weight = (float) ($mapping?->weight ?? 1);
+                    $quantity = ((float) ($metrics['conversions'] ?? 0)) * $weight;
                     if ($target !== 'conversion_value') {
                         $mapped[$key][$target] += $quantity;
                     }
                     if (in_array($target, ['leads', 'purchases', 'installs'], true)) {
                         $mapped[$key]['conversions'] += $quantity;
                     }
-                    $mapped[$key]['conversion_value'] += ((float) ($metrics['conversionsValue'] ?? 0)) * (float) $mapping->weight;
-                }
+                    $mapped[$key]['conversion_value'] += ((float) ($metrics['conversionsValue'] ?? 0)) * $weight;
             }
         }
 
@@ -478,7 +507,10 @@ class PerformanceCollectionService
                     'metrics' => [
                         'spend' => ((float) ($metrics['costMicros'] ?? 0)) / 1_000_000,
                         'impressions' => (int) ($metrics['impressions'] ?? 0), 'reach' => 0,
-                        'clicks' => (int) ($metrics['clicks'] ?? 0), ...$canonical,
+                        'clicks' => (int) ($metrics['clicks'] ?? 0), 'link_clicks' => (int) ($metrics['clicks'] ?? 0),
+                        'page_visits' => null, 'add_to_carts' => null, 'checkouts' => null,
+                        'funnel_source' => 'google_ads', 'funnel_diagnostics' => null, ...$canonical,
+                        'funnel_leads' => $canonical['leads'], 'funnel_purchases' => $canonical['purchases'],
                     ],
                 ];
                 if ($level === 'ad') {
@@ -523,7 +555,7 @@ class PerformanceCollectionService
     {
         $credentials = $account->connection->credentials;
         $url = 'https://graph.facebook.com/v24.0/'.(str_starts_with($account->external_id, 'act_') ? $account->external_id : 'act_'.$account->external_id).'/insights';
-        $fields = 'campaign_id,campaign_name,adset_id,adset_name,'.($level === 'ad' ? 'ad_id,ad_name,' : '').'objective,spend,impressions,reach,clicks,actions,action_values,date_start,date_stop';
+        $fields = 'campaign_id,campaign_name,adset_id,adset_name,'.($level === 'ad' ? 'ad_id,ad_name,' : '').'objective,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,date_start,date_stop';
         $response = Http::connectTimeout(10)->timeout(45)->get($url, [
             'access_token' => $credentials['access_token'], 'level' => $level, 'time_increment' => 1,
             'time_range' => json_encode(['since' => $start, 'until' => $end]), 'fields' => $fields,
@@ -541,6 +573,7 @@ class PerformanceCollectionService
 
         return array_map(function (array $row) use ($level, $mappings, $metadata, $version): array {
             $canonical = $this->metaCanonicalMetrics($row, $mappings);
+            $funnel = $this->metaFunnelMetrics($row);
             $entityId = (string) ($level === 'ad' ? ($row['ad_id'] ?? '') : ($row['adset_id'] ?? ''));
             $entity = $metadata[$entityId] ?? [];
             $base = [
@@ -553,7 +586,7 @@ class PerformanceCollectionService
                 'metrics' => array_merge([
                     'spend' => (float) ($row['spend'] ?? 0), 'impressions' => (int) ($row['impressions'] ?? 0),
                     'reach' => (int) ($row['reach'] ?? 0), 'clicks' => (int) ($row['clicks'] ?? 0),
-                ], $canonical),
+                ], $funnel, $canonical),
             ];
             if ($level === 'ad') {
                 $base += [
@@ -847,6 +880,34 @@ class PerformanceCollectionService
         ];
     }
 
+    private function metaFunnelMetrics(array $row): array
+    {
+        $hasLinkClicks = array_key_exists('inline_link_clicks', $row);
+
+        return [
+            'link_clicks' => (float) ($hasLinkClicks ? $row['inline_link_clicks'] : ($row['clicks'] ?? 0)),
+            'page_visits' => $this->firstMetaActionValue($row['actions'] ?? [], [
+                'landing_page_view', 'offsite_conversion.fb_pixel_view_content',
+            ]),
+            'add_to_carts' => $this->firstMetaActionValue($row['actions'] ?? [], [
+                'offsite_conversion.fb_pixel_add_to_cart', 'omni_add_to_cart', 'add_to_cart',
+            ]),
+            'checkouts' => $this->firstMetaActionValue($row['actions'] ?? [], [
+                'offsite_conversion.fb_pixel_initiate_checkout', 'omni_initiated_checkout', 'initiate_checkout',
+            ]),
+            'funnel_leads' => $this->firstMetaActionValue($row['actions'] ?? [], [
+                'offsite_conversion.fb_pixel_lead', 'lead', 'onsite_conversion.lead_grouped',
+                'onsite_conversion.lead', 'onsite_web_lead', 'onsite_conversion.messaging_conversation_started_7d',
+            ]),
+            'funnel_purchases' => $this->firstMetaActionValue($row['actions'] ?? [], [
+                'offsite_conversion.fb_pixel_purchase', 'purchase', 'omni_purchase', 'onsite_web_purchase',
+                'onsite_conversion.purchase', 'offline_conversion.purchase',
+            ]),
+            'funnel_source' => 'meta_ads',
+            'funnel_diagnostics' => $hasLinkClicks ? null : json_encode(['approximated_clicks' => true]),
+        ];
+    }
+
     private function metaCanonicalMetrics(array $row, $mappings): array
     {
         $canonical = $this->emptyCanonicalMetrics();
@@ -905,16 +966,41 @@ class PerformanceCollectionService
             return $fallback;
         }
 
-        if (($mapped['installs'] ?? 0) <= 0) {
-            $mapped['installs'] = $fallback['installs'];
+        foreach (['leads', 'purchases', 'installs'] as $terminalMetric) {
+            if (($mapped[$terminalMetric] ?? 0) <= 0 && ($fallback[$terminalMetric] ?? 0) > 0) {
+                $mapped[$terminalMetric] = $fallback[$terminalMetric];
+            }
         }
+
+        $mapped['conversions'] = max(
+            (float) ($mapped['conversions'] ?? 0),
+            (float) ($mapped['leads'] ?? 0),
+            (float) ($mapped['purchases'] ?? 0),
+            (float) ($mapped['installs'] ?? 0),
+        );
 
         return $mapped;
     }
 
     private function emptyCanonicalMetrics(): array
     {
-        return ['conversions' => 0.0, 'leads' => 0.0, 'purchases' => 0.0, 'installs' => 0.0, 'conversion_value' => 0.0];
+        return [
+            'conversions' => 0.0, 'leads' => 0.0, 'purchases' => 0.0, 'installs' => 0.0,
+            'page_visits' => 0.0, 'add_to_carts' => 0.0, 'checkouts' => 0.0,
+            'conversion_value' => 0.0,
+        ];
+    }
+
+    private function googleFunnelTarget(?string $category): ?string
+    {
+        return match (strtoupper((string) $category)) {
+            'PAGE_VIEW' => 'page_visits',
+            'ADD_TO_CART' => 'add_to_carts',
+            'BEGIN_CHECKOUT' => 'checkouts',
+            'PURCHASE' => 'purchases',
+            'SUBMIT_LEAD_FORM', 'CONTACT', 'REQUEST_QUOTE', 'BOOK_APPOINTMENT', 'QUALIFIED_LEAD', 'CONVERTED_LEAD' => 'leads',
+            default => null,
+        };
     }
 
     private function firstMetaActionValue(array $actions, array $preferredTypes): float
