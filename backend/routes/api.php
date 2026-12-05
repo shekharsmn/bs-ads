@@ -141,6 +141,7 @@ Route::middleware(['auth:sanctum', 'active', 'audit.mutations'])->group(function
     Route::get('/analytics-connections/google/redirect', [GoogleOAuthController::class, 'analyticsRedirect'])->middleware('role:admin');
     Route::get('/analytics-connections/oauth-pending', [AnalyticsConnectionController::class, 'pending'])->middleware('role:admin');
     Route::get('/analytics-connections/oauth-pending/events', [AnalyticsConnectionController::class, 'events'])->middleware('role:admin');
+    Route::post('/analytics-connections/property-setup', [AnalyticsConnectionController::class, 'prepareProperty'])->middleware('role:admin');
     Route::get('/analytics-connections', [AnalyticsConnectionController::class, 'index']);
     Route::post('/analytics-connections', [AnalyticsConnectionController::class, 'store'])->middleware('role:admin');
     Route::put('/analytics-connections/{analyticsConnection}', [AnalyticsConnectionController::class, 'update'])->middleware('role:admin');

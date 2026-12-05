@@ -13,8 +13,6 @@ use Carbon\CarbonImmutable;
 use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsStreamRequest;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Log;
-use Throwable;
 
 class PerformanceCollectionService
 {
@@ -25,11 +23,9 @@ class PerformanceCollectionService
     /** Rich Meta creative expansions can exceed Graph's response-size limit at the normal page size. */
     private const META_CREATIVE_PAGE_SIZE = 50;
 
-    public function __construct(private readonly GoogleAnalyticsFunnelService $analytics) {}
-
     public function collect(AdAccount $account, ?string $start = null, ?string $end = null): void
     {
-        $account->loadMissing(['connection', 'client', 'analyticsConnection']);
+        $account->loadMissing(['connection', 'client']);
         $end ??= now($account->timezone)->subDay()->toDateString();
         $windowDays = $account->last_collected_at ? self::INCREMENTAL_COLLECTION_DAYS : self::INITIAL_COLLECTION_DAYS;
         $start ??= CarbonImmutable::parse($end, $account->timezone)->subDays($windowDays - 1)->toDateString();
@@ -176,17 +172,6 @@ class PerformanceCollectionService
             $account->update(['last_collected_at' => $now, 'last_error' => null]);
             $account->connection->update(['status' => 'healthy', 'last_synced_at' => $now, 'last_healthy_at' => $now, 'last_error' => null]);
         });
-        if ($account->platform === Platform::Google && $account->analyticsConnection) {
-            try {
-                $this->analytics->collect($account, $start, $end);
-            } catch (Throwable $error) {
-                $account->analyticsConnection->update(['status' => 'error', 'last_synced_at' => now(), 'last_error' => $error->getMessage()]);
-                Log::warning('Google Analytics funnel collection failed.', [
-                    'ad_account_id' => $account->id, 'analytics_connection_id' => $account->analytics_connection_id,
-                    'exception' => $error::class, 'message' => $error->getMessage(),
-                ]);
-            }
-        }
     }
 
     private function google(AdAccount $account, string $start, string $end): array

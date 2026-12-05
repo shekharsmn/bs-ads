@@ -26,7 +26,7 @@ class ClientController extends Controller
     {
         ClientAccess::authorize($request->user(), $client);
 
-        return $client->load(['users:id,name,email,role', 'adAccounts.connection:id,name,status', 'reportSchedules.adAccount:id,name,platform'])
+        return $client->load(['users:id,name,email,role', 'adAccounts.connection:id,name,status', 'analyticsConnections:id,client_id,name,property_id,property_name,status,last_synced_at', 'primaryAnalyticsConnection:id,client_id,name,property_id,property_name,status,last_synced_at', 'reportSchedules.adAccount:id,name,platform'])
             ->loadCount(['incidents' => fn ($query) => $query->whereNot('status', 'resolved'), 'adLibrarySearches', 'adLibraryAudits', 'reportRuns']);
     }
 
@@ -43,12 +43,21 @@ class ClientController extends Controller
     {
         ClientAccess::authorize($request->user(), $client, true);
         $oldObjective = (string) $client->objective;
-        $client->update($this->validated($request, $client));
+        $oldPrimary = $client->primary_analytics_connection_id;
+        $data = $this->validated($request, $client);
+        if (array_key_exists('primary_analytics_connection_id', $data) && $data['primary_analytics_connection_id'] !== null) {
+            abort_unless($client->analyticsConnections()->whereKey($data['primary_analytics_connection_id'])->exists(), 422, 'The primary Analytics property must belong to this client.');
+        }
+        $client->update($data);
         if ($oldObjective !== (string) $client->objective) {
             $client->adAccounts()->whereNull('reporting_objective')->get()->each(function ($account): void {
                 $end = CarbonImmutable::now($account->timezone)->subDay();
                 app(WorkloadQueue::class)->collection($account->id, $end->subDays(29)->toDateString(), $end->toDateString(), (string) Str::uuid(), rerunIfActive: true);
             });
+        }
+        if ($oldPrimary !== $client->primary_analytics_connection_id || array_key_exists('analytics_lead_event', $data)) {
+            $end = CarbonImmutable::now($client->timezone)->subDay();
+            app(WorkloadQueue::class)->clientAnalytics($client->id, $end->subDays(29)->toDateString(), $end->toDateString(), (string) Str::uuid());
         }
 
         return $client->fresh();
@@ -103,6 +112,8 @@ class ClientController extends Controller
             'slug' => ['nullable', 'string', 'max:100', Rule::unique('clients')->ignore($client)],
             'timezone' => 'sometimes|required|timezone', 'currency' => 'sometimes|required|string|size:3',
             'objective' => ['sometimes', 'required', new Enum(ReportingObjective::class)], 'goals' => 'nullable|array',
+            'primary_analytics_connection_id' => 'sometimes|nullable|integer|exists:analytics_connections,id',
+            'analytics_lead_event' => ['sometimes', 'required', 'string', 'max:100', 'regex:/^[A-Za-z0-9_]+$/'],
             'chat_visibility' => 'sometimes|required|in:internal,client', 'google_chat_webhook' => 'nullable|url|starts_with:https://chat.googleapis.com/',
             'active' => 'sometimes|boolean',
         ]);

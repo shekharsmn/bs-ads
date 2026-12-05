@@ -8,6 +8,7 @@ import { AsyncStateNotice } from './ui/AsyncState'
 import PerformancePeriodControl from './PerformancePeriodControl'
 import PerformanceTrendChart from './PerformanceTrendChart'
 import CreativePerformancePanel from './CreativePerformancePanel'
+import ClientAnalyticsFunnel from './ClientAnalyticsFunnel'
 
 export default function ClientPerformanceOverview({ client, clientId, range, dates, onPeriodChange }) {
   const performance = useQuery({
@@ -24,6 +25,7 @@ export default function ClientPerformanceOverview({ client, clientId, range, dat
   return <section className="client-performance-overview">
     <header className="client-performance-toolbar"><div><h2>Account performance</h2><p>Completed-day results across every connected account.</p></div><PerformancePeriodControl range={range} startDate={dates.start_date} endDate={dates.end_date} timezone={client?.timezone} onChange={onPeriodChange}/></header>
     <AsyncStateNotice queries={[performance]} partialText="Some client performance could not be loaded."/>
+    <ClientAnalyticsFunnel funnel={performance.data?.analytics_funnel}/>
 
     {groups.length > 1 && <div className="client-currency-notice"><DatabaseZap size={14}/><span>Metrics are separated by currency so spend, cost, and revenue are never blended.</span></div>}
     <div className="client-currency-summaries">

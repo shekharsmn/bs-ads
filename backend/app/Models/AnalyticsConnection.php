@@ -24,5 +24,5 @@ class AnalyticsConnection extends Model
     }
 
     public function client() { return $this->belongsTo(Client::class); }
-    public function adAccounts() { return $this->hasMany(AdAccount::class); }
+    public function snapshots() { return $this->hasMany(ClientAnalyticsSnapshot::class); }
 }

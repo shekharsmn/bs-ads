@@ -2,6 +2,8 @@
 
 namespace Tests\Feature;
 
+use App\Models\AnalyticsConnection;
+use App\Models\Client;
 use App\Models\PlatformConnection;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -87,5 +89,96 @@ class PlatformConnectionOAuthTest extends TestCase
 
         $this->assertStringContainsString('Reference%3A', $location);
         $this->assertStringNotContainsString('provider-secret-detail', $location);
+    }
+
+    public function test_analytics_oauth_explains_when_the_admin_api_is_disabled(): void
+    {
+        config()->set('google_ads.developer_token', 'developer-token');
+        config()->set('google_ads.client_id', 'client-id');
+        config()->set('google_ads.client_secret', 'client-secret');
+        config()->set('google_ads.oauth_redirect_uri', 'http://frontend.test/api/oauth/google/callback');
+        config()->set('services.google_workspace.frontend_url', 'http://frontend.test');
+        Http::fake([
+            'https://oauth2.googleapis.com/token' => Http::response([
+                'refresh_token' => 'refresh-secret', 'access_token' => 'access-secret',
+            ]),
+            'https://analyticsadmin.googleapis.com/*' => Http::response(['error' => [
+                'code' => 403,
+                'status' => 'PERMISSION_DENIED',
+                'message' => 'Google Analytics Admin API has not been used in project 123 before or it is disabled.',
+                'details' => [['reason' => 'SERVICE_DISABLED']],
+            ]], 403),
+        ]);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Acme', 'slug' => 'acme-analytics-oauth']);
+
+        $redirect = $this->actingAs($admin)->get('/api/analytics-connections/google/redirect?client_id='.$client->id)->assertRedirect();
+        parse_str((string) parse_url($redirect->headers->get('Location'), PHP_URL_QUERY), $query);
+        $this->assertSame('https://www.googleapis.com/auth/analytics.readonly', $query['scope']);
+
+        $response = $this->get('/api/oauth/google/callback?state='.$query['state'].'&code=oauth-code')->assertRedirect();
+        $location = urldecode((string) $response->headers->get('Location'));
+
+        $this->assertStringContainsString('Enable the Google Analytics Admin API', $location);
+        $this->assertStringContainsString('Reference:', $location);
+        $this->assertStringNotContainsString('project 123', $location);
+    }
+
+    public function test_existing_analytics_authorization_discovers_more_properties_without_oauth(): void
+    {
+        config()->set('google_ads.client_id', 'client-id');
+        config()->set('google_ads.client_secret', 'client-secret');
+        Http::fake([
+            'https://oauth2.googleapis.com/token' => Http::response(['access_token' => 'access-secret']),
+            'https://analyticsadmin.googleapis.com/*' => Http::response(['accountSummaries' => [[
+                'displayName' => 'Acme Analytics',
+                'propertySummaries' => [
+                    ['property' => 'properties/1001', 'displayName' => 'Main Store'],
+                    ['property' => 'properties/1002', 'displayName' => 'Outlet Store'],
+                ],
+            ]]]),
+        ]);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Acme', 'slug' => 'acme-existing-analytics']);
+        AnalyticsConnection::create([
+            'client_id' => $client->id, 'name' => 'Main Store GA4', 'property_id' => '1001',
+            'credentials' => ['refresh_token' => 'saved-refresh-secret'], 'status' => 'healthy',
+        ]);
+
+        $this->actingAs($admin)->postJson('/api/analytics-connections/property-setup', ['client_id' => $client->id])
+            ->assertOk()
+            ->assertJsonPath('properties.1.property_id', '1002');
+
+        Http::assertSentCount(2);
+    }
+
+    public function test_analytics_reconnect_refreshes_every_property_for_the_client(): void
+    {
+        config()->set('google_ads.developer_token', 'developer-token');
+        config()->set('google_ads.client_id', 'client-id');
+        config()->set('google_ads.client_secret', 'client-secret');
+        config()->set('google_ads.oauth_redirect_uri', 'http://frontend.test/api/oauth/google/callback');
+        config()->set('services.google_workspace.frontend_url', 'http://frontend.test');
+        Http::fake(['https://oauth2.googleapis.com/token' => Http::response([
+            'refresh_token' => 'replacement-refresh-secret', 'access_token' => 'access-secret',
+        ])]);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Acme', 'slug' => 'acme-analytics-reconnect']);
+        $first = AnalyticsConnection::create([
+            'client_id' => $client->id, 'name' => 'Main', 'property_id' => '1001',
+            'credentials' => ['refresh_token' => 'old-secret'], 'status' => 'error',
+        ]);
+        $second = AnalyticsConnection::create([
+            'client_id' => $client->id, 'name' => 'Outlet', 'property_id' => '1002',
+            'credentials' => ['refresh_token' => 'old-secret'], 'status' => 'healthy',
+        ]);
+
+        $redirect = $this->actingAs($admin)->get('/api/analytics-connections/google/redirect?client_id='.$client->id.'&connection_id='.$first->id)->assertRedirect();
+        parse_str((string) parse_url($redirect->headers->get('Location'), PHP_URL_QUERY), $query);
+        $this->get('/api/oauth/google/callback?state='.$query['state'].'&code=oauth-code')
+            ->assertRedirectContains('connected=analytics_reconnected');
+
+        $this->assertSame('replacement-refresh-secret', $first->fresh()->credentials['refresh_token']);
+        $this->assertSame('replacement-refresh-secret', $second->fresh()->credentials['refresh_token']);
     }
 }

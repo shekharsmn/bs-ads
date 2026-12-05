@@ -3,10 +3,12 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\AnalyticsConnection;
 use App\Models\PlatformConnection;
 use App\Models\User;
 use App\Services\GoogleAdsClientFactory;
 use Google\Ads\GoogleAds\V23\Services\ListAccessibleCustomersRequest;
+use Illuminate\Http\Client\Response;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -55,6 +57,10 @@ class GoogleOAuthController extends Controller
             'client_id' => 'required|integer|exists:clients,id',
             'connection_id' => 'nullable|integer|exists:analytics_connections,id',
         ]);
+        if (isset($data['connection_id'])) {
+            AnalyticsConnection::query()->whereKey($data['connection_id'])
+                ->where('client_id', $data['client_id'])->firstOrFail();
+        }
 
         return $this->startOAuth($request->user()->id, [
             'purpose' => 'analytics_connection',
@@ -129,10 +135,27 @@ class GoogleOAuthController extends Controller
             if (! $user?->isAdmin()) {
                 return redirect()->away($completionUrl.'?error='.urlencode('Your admin access is no longer active.'));
             }
+            if (isset($pendingState['connection_id'])) {
+                $anchor = AnalyticsConnection::query()->whereKey($pendingState['connection_id'])
+                    ->where('client_id', $pendingState['client_id'])->firstOrFail();
+                AnalyticsConnection::query()->where('client_id', $anchor->client_id)->get()->each(function (AnalyticsConnection $connection) use ($refreshToken): void {
+                    $connection->update([
+                        'credentials' => ['refresh_token' => $refreshToken],
+                        'status' => 'pending',
+                        'last_error' => null,
+                    ]);
+                });
+
+                return redirect()->away($completionUrl.'?connected=analytics_reconnected');
+            }
             $summary = Http::withToken((string) ($body['access_token'] ?? ''))->timeout(20)
                 ->get('https://analyticsadmin.googleapis.com/v1beta/accountSummaries', ['pageSize' => 200]);
             if (! $summary->successful()) {
-                return $this->oauthFailure($completionUrl, 'Google Analytics properties could not be discovered.', ['status' => $summary->status()]);
+                return $this->oauthFailure(
+                    $completionUrl,
+                    $this->analyticsDiscoveryFailureMessage($summary),
+                    ['service' => 'analytics_admin', ...$this->googleApiErrorContext($summary)],
+                );
             }
             $properties = collect($summary->json('accountSummaries', []))->flatMap(fn (array $account) =>
                 collect($account['propertySummaries'] ?? [])->map(fn (array $property) => [
@@ -207,6 +230,36 @@ class GoogleOAuthController extends Controller
         Log::warning('Google Ads OAuth failed.', ['reference' => $reference, ...$context]);
 
         return redirect()->away($completionUrl.'?error='.urlencode($message.' Reference: '.$reference));
+    }
+
+    private function analyticsDiscoveryFailureMessage(Response $response): string
+    {
+        $googleMessage = strtolower((string) $response->json('error.message', ''));
+        $reason = strtolower((string) data_get($response->json(), 'error.details.0.reason', ''));
+        $apiDisabled = str_contains($googleMessage, 'has not been used')
+            || str_contains($googleMessage, 'is disabled')
+            || in_array($reason, ['service_disabled', 'access_not_configured'], true);
+
+        if ($apiDisabled) {
+            return 'Enable the Google Analytics Admin API in the Google Cloud project used by this OAuth client, then connect again.';
+        }
+
+        if ($response->status() === 403) {
+            return 'Google denied Analytics property discovery. Enable the Google Analytics Admin API and make sure this Google user can access a GA4 property, then connect again.';
+        }
+
+        return 'Google Analytics properties could not be discovered. Try connecting again.';
+    }
+
+    private function googleApiErrorContext(Response $response): array
+    {
+        return array_filter([
+            'status' => $response->status(),
+            'google_status' => $response->json('error.status'),
+            'google_code' => $response->json('error.code'),
+            'google_message' => mb_substr((string) $response->json('error.message', ''), 0, 1000),
+            'google_details' => $response->json('error.details'),
+        ], fn ($value) => $value !== null && $value !== '' && $value !== []);
     }
 
     private function startOAuth(int $userId, array $context = [])

@@ -204,6 +204,7 @@ class PerformanceReadService
             'reporting_dates' => ['start' => $start, 'end' => $end],
             'accounts' => $accountRows,
             'currency_groups' => $currencyGroups,
+            'analytics_funnel' => $this->clientAnalyticsFunnel($client, $start, $end),
             'creative_performance' => $this->creatives->client($client, $start, $end, $campaignIdsByAccount),
         ];
     }
@@ -248,6 +249,7 @@ class PerformanceReadService
             'reporting_dates' => ['start' => $start, 'end' => $end],
             'accounts' => $accountRows,
             'currency_groups' => $currencyGroups,
+            'analytics_funnel' => $this->clientAnalyticsFunnel($client, $start, $end),
             'creative_performance' => $this->creatives->client($client, $start, $end),
         ];
     }
@@ -363,9 +365,7 @@ class PerformanceReadService
         foreach (self::FUNNEL_COLUMNS as $column) {
             $query->selectRaw("SUM({$column}) as {$column}");
         }
-        $query->selectRaw('MAX(funnel_source) as funnel_source')
-            ->selectRaw('COUNT(DISTINCT funnel_source) as funnel_source_count')
-            ->selectRaw('MAX(funnel_diagnostics) as funnel_diagnostics');
+        $query->selectRaw('MAX(funnel_diagnostics) as funnel_diagnostics');
 
         return $groups ? $query->groupBy($groups) : $query;
     }
@@ -434,18 +434,11 @@ class PerformanceReadService
             'leads' => $row?->funnel_leads !== null ? (float) $row->funnel_leads : null,
             'purchases' => $row?->funnel_purchases !== null ? (float) $row->funnel_purchases : null,
         ];
-        $source = (string) ($row->funnel_source ?? ($account->platform->value === 'meta' ? 'meta_ads' : 'google_ads'));
+        $source = $account->platform->value === 'meta' ? 'meta_ads' : 'google_ads';
         $warnings = [];
-        if ((int) ($row->funnel_source_count ?? 0) > 1) {
-            $warnings[] = 'This period contains funnel data from more than one source.';
-            $source = 'mixed';
-        }
         $diagnostics = json_decode((string) ($row->funnel_diagnostics ?? ''), true) ?: [];
         if ($diagnostics['approximated_clicks'] ?? false) {
             $warnings[] = 'Link clicks were unavailable, so total clicks are shown as an approximation.';
-        }
-        if ($diagnostics['timezone_mismatch'] ?? false) {
-            $warnings[] = 'GA4 and the ad account use different reporting timezones.';
         }
         $modes = [];
         if (in_array($objective, ['ecommerce', 'both'], true)) {
@@ -457,7 +450,7 @@ class PerformanceReadService
 
         return [
             'objective' => $objective, 'available' => (bool) $row, 'source' => $source,
-            'source_label' => match ($source) { 'meta_ads' => 'Meta attributed', 'ga4' => 'GA4 sessions and events', 'mixed' => 'Mixed sources', default => 'Google Ads' },
+            'source_label' => $source === 'meta_ads' ? 'Meta attributed' : 'Google Ads',
             'cpm' => MetricCalculator::divide($spend * 1000, $impressions),
             'ctr' => MetricCalculator::divide($clicks * 100, $impressions),
             'modes' => $modes, 'warnings' => $warnings,
@@ -485,9 +478,56 @@ class PerformanceReadService
         return ['stages' => $stages];
     }
 
+    private function clientAnalyticsFunnel(Client $client, string $start, string $end): array
+    {
+        $client->loadMissing('primaryAnalyticsConnection:id,client_id,property_id,property_name,status,last_synced_at');
+        $property = $client->primaryAnalyticsConnection;
+        if (! $property) return ['available' => false, 'modes' => [], 'channels' => [], 'warnings' => ['Choose a primary GA4 property in Client Settings.']];
+
+        $rows = DB::table('client_analytics_snapshots')->where('client_id', $client->id)
+            ->where('analytics_connection_id', $property->id)->whereBetween('metric_date', [$start, $end])->get();
+        $keys = ['sessions', 'add_to_carts', 'checkouts', 'purchases', 'leads'];
+        $totals = collect($keys)->mapWithKeys(fn ($key) => [$key => (float) $rows->sum($key)])->all();
+        $channels = $rows->groupBy(fn ($row) => $this->analyticsChannelBucket((string) $row->channel_group))->map(function ($bucket, $label) use ($keys) {
+            return ['label' => $label, ...collect($keys)->mapWithKeys(fn ($key) => [$key => (float) $bucket->sum($key)])->all()];
+        })->values();
+        $modes = [];
+        if (in_array((string) $client->objective, ['ecommerce', 'both'], true)) $modes['ecommerce'] = $this->analyticsFunnelMode($totals, ['sessions', 'add_to_carts', 'checkouts', 'purchases']);
+        if (in_array((string) $client->objective, ['lead_gen', 'both'], true)) $modes['leads'] = $this->analyticsFunnelMode($totals, ['sessions', 'leads']);
+
+        return [
+            'available' => $rows->isNotEmpty(), 'source' => 'ga4', 'source_label' => 'GA4 all website traffic',
+            'property' => $property->only(['id', 'property_id', 'property_name']),
+            'freshness_timestamp' => $rows->max('collected_at'), 'modes' => $modes, 'channels' => $channels,
+            'warnings' => $rows->isEmpty() ? ['No GA4 data has been collected for this period.'] : [],
+        ];
+    }
+
+    private function analyticsFunnelMode(array $values, array $keys): array
+    {
+        $labels = ['sessions' => 'Sessions', 'add_to_carts' => 'Add to cart', 'checkouts' => 'Checkout', 'purchases' => 'Purchases', 'leads' => 'Leads'];
+        $previous = null;
+        return ['stages' => collect($keys)->map(function ($key) use ($values, $labels, &$previous) {
+            $value = $values[$key];
+            $stage = ['key' => $key, 'label' => $labels[$key], 'value' => $value, 'available' => true,
+                'rate_from_previous' => $previous !== null ? MetricCalculator::divide($value * 100, $previous) : null,
+                'dropoff' => $previous !== null ? max(0, $previous - $value) : null,
+                'over_attributed' => $previous !== null && $value > $previous];
+            $previous = $value;
+            return $stage;
+        })->all()];
+    }
+
+    private function analyticsChannelBucket(string $channel): string
+    {
+        if (in_array($channel, ['Paid Search', 'Paid Social', 'Paid Shopping', 'Paid Video', 'Display', 'Cross-network'], true)) return 'Paid';
+        if (str_starts_with($channel, 'Organic')) return 'Organic';
+        return 'Other';
+    }
+
     private function accountPayload(AdAccount $account): array
     {
-        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'reporting_objective', 'effective_reporting_objective', 'target_costs', 'analytics_connection_id']) + [
+        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'reporting_objective', 'effective_reporting_objective', 'target_costs']) + [
             'client' => $account->client?->only(['id', 'name', 'objective']),
         ];
     }

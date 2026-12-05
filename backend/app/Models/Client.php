@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class Client extends Model
 {
-    protected $fillable = ['name', 'slug', 'timezone', 'currency', 'objective', 'goals', 'chat_visibility', 'google_chat_webhook', 'active', 'portal_enabled'];
+    protected $fillable = ['name', 'slug', 'timezone', 'currency', 'objective', 'primary_analytics_connection_id', 'analytics_lead_event', 'goals', 'chat_visibility', 'google_chat_webhook', 'active', 'portal_enabled'];
 
     protected $hidden = ['google_chat_webhook'];
     protected $appends = ['google_chat_webhook_configured'];
@@ -20,6 +20,8 @@ class Client extends Model
     public function connections() { return $this->hasMany(PlatformConnection::class); }
     public function adAccounts() { return $this->hasMany(AdAccount::class); }
     public function analyticsConnections() { return $this->hasMany(AnalyticsConnection::class); }
+    public function primaryAnalyticsConnection() { return $this->belongsTo(AnalyticsConnection::class, 'primary_analytics_connection_id'); }
+    public function analyticsSnapshots() { return $this->hasMany(ClientAnalyticsSnapshot::class); }
     public function alertRules() { return $this->hasMany(AlertRule::class); }
     public function conversionMappings() { return $this->hasMany(ConversionMapping::class); }
     public function incidents() { return $this->hasMany(AlertIncident::class); }

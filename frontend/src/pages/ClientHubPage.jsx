@@ -2,7 +2,7 @@ import CommercePanel from '../components/CommercePanel'
 import { createElement, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
-import { Activity, AlertTriangle, BarChart3, Cable, ClipboardCheck, FileText, LibraryBig, Settings2, ShieldCheck, Trash2, UserRoundCheck } from 'lucide-react'
+import { Activity, AlertTriangle, BarChart3, Cable, ClipboardCheck, FileText, LibraryBig, Settings2, ShieldCheck, SlidersHorizontal, Trash2, UserRoundCheck } from 'lucide-react'
 import { api } from '../api/client'
 import { AsyncStateNotice } from '../components/ui/AsyncState'
 import { ScopedAlerts, ScopedConnections, ScopedDataHealth, ScopedReports } from '../components/ScopedOperations'
@@ -13,6 +13,7 @@ import { useAuth } from '../context/AuthContext'
 import { useToast } from '../context/ToastContext'
 import { completedPeriodRange } from '../lib/performance'
 import ClientPortalAccessPanel from '../components/ClientPortalAccessPanel'
+import ClientAnalyticsSettingsPanel from '../components/ClientAnalyticsSettingsPanel'
 
 const tabs = [
   ['overview', 'Overview', BarChart3], ['accounts', 'Ad accounts', Settings2], ['connections', 'Connections', Cable],
@@ -40,7 +41,7 @@ export default function ClientHubPage() {
   const dates = { start_date: search.get('start_date') || preset.start_date, end_date: search.get('end_date') || preset.end_date }
   const updatePeriod = next => setSearch(current => { const merged = new URLSearchParams(current); Object.entries(next).forEach(([key, value]) => value ? merged.set(key, value) : merged.delete(key)); return merged }, { replace: true })
   const accountCount = client.data?.ad_accounts?.length || 0
-  const visibleTabs = user?.role === 'admin' ? [...tabs, ['client-access', 'Client access', ShieldCheck]] : tabs
+  const visibleTabs = [...tabs, ...(['admin', 'marketer'].includes(user?.role) ? [['settings', 'Settings', SlidersHorizontal]] : []), ...(user?.role === 'admin' ? [['client-access', 'Client access', ShieldCheck]] : [])]
   const alertCount = client.data?.incidents_count || 0
   const removeAccount = useMutation({
     mutationFn: account => api.deleteAdAccount(account.id),
@@ -70,6 +71,7 @@ export default function ClientHubPage() {
     {active === 'library' && <section className="client-hub-section"><SectionHead title="Ad library" subtitle="Saved research and collection activity linked to this client." action={<Link to={`/ad-library?related_client_id=${clientId}`}>Open Ad Library</Link>}/><AsyncStateNotice queries={[library]}/>{(library.data?.searches || []).map(item => <Link className="client-account-row" key={item.id} to={`/ad-library?related_client_id=${clientId}`}><LibraryBig size={16}/><span><strong>{item.name}</strong><small>{item.company_name} · {item.company_type} · {item.runs_count} runs</small></span></Link>)}{library.isSuccess && !(library.data?.searches || []).length && <Empty>No Ad Library searches are linked to this client.</Empty>}</section>}
     {active === 'audits' && <section className="client-hub-section"><SectionHead title="Content audits" subtitle="Creative audits linked through the client’s Ad Library research." action={<Link to={`/ad-library/audits?related_client_id=${clientId}`}>Open Content Audits</Link>}/><AsyncStateNotice queries={[audits]}/>{(audits.data?.data || []).map(audit => <Link className="client-account-row" key={audit.id} to={`/ad-library/audits/${audit.id}`}><ClipboardCheck size={16}/><span><strong>{audit.name}</strong><small>{audit.company_name} · {audit.status} · {audit.creatives_count} creatives</small></span></Link>)}{audits.isSuccess && !(audits.data?.data || []).length && <Empty>No content audits are linked to this client.</Empty>}</section>}
     {active === 'reports' && <ScopedReports clientId={clientId} limit={25}/>} 
+    {active === 'settings' && ['admin', 'marketer'].includes(user?.role) && client.data && <ClientAnalyticsSettingsPanel client={client.data}/>}
     {active === 'client-access' && user?.role === 'admin' && <ClientPortalAccessPanel clientId={clientId}/>}
     <ConfirmDialog open={Boolean(pendingDelete)} title={`Delete ${pendingDelete?.name || 'ad account'}?`} description="This permanently removes the account’s collected metrics, campaigns, ads, data-health issues, alert policies, and report schedules. Historical reports and alert incidents are retained without the account link." confirmLabel="Delete account" busy={removeAccount.isPending} onClose={() => setPendingDelete(null)} onConfirm={() => pendingDelete && removeAccount.mutate(pendingDelete)}/>
   </main>

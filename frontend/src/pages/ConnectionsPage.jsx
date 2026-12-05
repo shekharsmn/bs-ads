@@ -8,8 +8,10 @@ import { AsyncStateNotice } from '../components/ui/AsyncState'
 import ScopeFilterBar from '../components/ScopeFilterBar'
 import { useAuth } from '../context/AuthContext'
 import { buildAccountAssignmentPayload, hasCompleteAccountAssignments } from '../lib/accountAssignments'
+import { groupAnalyticsConnections, hasAnalyticsConnection } from '../lib/analyticsConnections'
 import { connectionErrorGuidance, discoveryErrorMessage } from '../lib/connectionErrors'
 import { Page } from './ClientsPage'
+import './analytics-connections.css'
 
 const emptyForm = {
   platform: 'google',
@@ -44,9 +46,7 @@ export default function ConnectionsPage() {
   const [analyticsClientId, setAnalyticsClientId] = useState('')
   const [analyticsPending, setAnalyticsPending] = useState(null)
   const [analyticsPropertyId, setAnalyticsPropertyId] = useState('')
-  const [analyticsAccountIds, setAnalyticsAccountIds] = useState([])
-  const [analyticsLeadEvents, setAnalyticsLeadEvents] = useState('generate_lead')
-  const [analyticsEventOptions, setAnalyticsEventOptions] = useState([])
+  const [analyticsPreparing, setAnalyticsPreparing] = useState(false)
 
   const clients = useQuery({ queryKey: ['clients'], queryFn: () => api.getClients().then(response => response.data) })
   const filters = { client_id: search.get('client_id') || undefined, ad_account_id: search.get('ad_account_id') || undefined, platform: search.get('platform') || undefined, status: search.get('status') || undefined }
@@ -102,25 +102,50 @@ export default function ConnectionsPage() {
   }, [connections.data, discover])
 
   useEffect(() => {
-    if (new URLSearchParams(window.location.search).get('connected') !== 'analytics') return
+    const connected = new URLSearchParams(window.location.search).get('connected')
+    if (connected === 'analytics_reconnected') {
+      window.history.replaceState({}, '', '/connections')
+      qc.invalidateQueries({ queryKey: ['analytics-connections'] })
+      return
+    }
+    if (connected !== 'analytics') return
     api.getAnalyticsOAuthPending().then(response => {
       setAnalyticsPending(response.data)
       setAnalyticsClientId(String(response.data.client_id))
       window.history.replaceState({}, '', '/connections')
     }).catch(requestError => setError(requestError.response?.data?.message || 'Google Analytics setup could not be resumed.'))
-  }, [])
-
-  useEffect(() => {
-    if (!analyticsPropertyId || !analyticsPending) return
-    api.getAnalyticsPendingEvents(analyticsPropertyId).then(response => setAnalyticsEventOptions(response.data.events || [])).catch(() => setAnalyticsEventOptions([]))
-  }, [analyticsPending, analyticsPropertyId])
+  }, [qc])
 
   const saveAnalytics = useMutation({
-    mutationFn: () => api.createAnalyticsConnection({ property_id: analyticsPropertyId, ad_account_ids: analyticsAccountIds, lead_events: analyticsLeadEvents.split(',').map(value => value.trim()).filter(Boolean) }),
-    onSuccess: async () => { setAnalyticsPending(null); setAnalyticsPropertyId(''); setAnalyticsAccountIds([]); setAnalyticsLeadEvents('generate_lead'); await qc.invalidateQueries({ queryKey: ['analytics-connections'] }); await qc.invalidateQueries({ queryKey: ['connections'] }) },
+    mutationFn: () => api.createAnalyticsConnection({ property_id: analyticsPropertyId }),
+    onSuccess: async () => { setAnalyticsPending(null); setAnalyticsPropertyId(''); await qc.invalidateQueries({ queryKey: ['analytics-connections'] }); await qc.invalidateQueries({ queryKey: ['clients'] }) },
     onError: requestError => setError(requestError.response?.data?.message || 'Google Analytics connection could not be saved.'),
   })
-  const removeAnalytics = useMutation({ mutationFn: connection => api.deleteAnalyticsConnection(connection.id), onSuccess: () => qc.invalidateQueries({ queryKey: ['analytics-connections'] }) })
+  const removeAnalytics = useMutation({
+    mutationFn: connection => api.deleteAnalyticsConnection(connection.id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['analytics-connections'] }),
+    onError: requestError => setError(requestError.response?.data?.message || 'Google Analytics property could not be removed.'),
+  })
+
+  const beginAnalyticsSetup = async () => {
+    if (!analyticsClientId) return
+    setError('')
+    const existing = (analyticsConnections.data || []).find(connection => String(connection.client_id) === String(analyticsClientId))
+    if (!existing) {
+      window.location.href = api.analyticsConnectionUrl({ client_id: analyticsClientId })
+      return
+    }
+    setAnalyticsPreparing(true)
+    try {
+      const response = await api.prepareAnalyticsPropertySetup({ client_id: Number(analyticsClientId) })
+      setAnalyticsPending(response.data)
+      setAnalyticsPropertyId('')
+    } catch (requestError) {
+      setError(requestError.response?.data?.message || 'Google Analytics properties could not be loaded.')
+    } finally {
+      setAnalyticsPreparing(false)
+    }
+  }
 
   const createMeta = useMutation({
     mutationFn: async () => {
@@ -272,19 +297,22 @@ export default function ConnectionsPage() {
   const selectedCount = Object.values(selection).filter(item => item.selected).length
   const assignmentsComplete = hasCompleteAccountAssignments(selection, clientList)
 
-  const googleAccountsForAnalytics = (connections.data || []).flatMap(connection => connection.platform === 'google' ? (connection.ad_accounts || []) : []).filter(account => String(account.client_id) === String(analyticsClientId))
+  const analyticsList = analyticsConnections.data || []
+  const selectedClientHasAnalytics = hasAnalyticsConnection(analyticsList, analyticsClientId)
+  const connectedPropertyIds = new Set(analyticsList.filter(connection => String(connection.client_id) === String(analyticsPending?.client_id)).map(connection => String(connection.property_id)))
+  const availableAnalyticsProperties = (analyticsPending?.properties || []).filter(property => !connectedPropertyIds.has(String(property.property_id)))
+  const analyticsGroups = groupAnalyticsConnections(analyticsList)
 
   return <Page title="Connections" subtitle="Connect advertising and analytics sources, then assign them to clients.">
     <AsyncStateNotice queries={[clients, connections, analyticsConnections]}/>
     <ScopeFilterBar clientId={search.get('client_id') || ''} accountId={search.get('ad_account_id') || ''} onScopeChange={setScope} onAccountChange={value => setFilter('ad_account_id', value)}><select value={search.get('platform') || ''} onChange={event => setFilter('platform', event.target.value)}><option value="">All platforms</option><option value="google">Google Ads</option><option value="meta">Meta</option></select><select value={search.get('status') || ''} onChange={event => setFilter('status', event.target.value)}><option value="">All statuses</option><option value="healthy">Healthy</option><option value="pending">Pending</option><option value="error">Error</option><option value="disconnected">Disconnected</option></select></ScopeFilterBar>
     <div className="ops-toolbar">
       {user?.role === 'admin' && !showConnect && <button className="ops-primary" onClick={() => { setShowConnect(true); setSetupStep(1); setError('') }}><Plus size={15}/> Connect platform</button>}
-      {user?.role === 'admin' && !analyticsPending && <div className="analytics-connect-control"><select aria-label="Client for Google Analytics" value={analyticsClientId} onChange={event => setAnalyticsClientId(event.target.value)}><option value="">Choose client for GA4</option>{clientList.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button disabled={!analyticsClientId} onClick={() => { window.location.href = api.analyticsConnectionUrl({ client_id: analyticsClientId }) }}><BarChart3 size={14}/> Connect Google Analytics</button></div>}
     </div>
 
-    {analyticsPending && <section className="analytics-setup-card"><header><div><span>Google Analytics 4</span><h2>Finish analytics setup</h2><p>Select the property and Google Ads accounts that share the same website.</p></div><button aria-label="Close Analytics setup" onClick={() => setAnalyticsPending(null)}><X size={15}/></button></header><div className="connection-fields two"><Field label="GA4 property"><select value={analyticsPropertyId} onChange={event => setAnalyticsPropertyId(event.target.value)}><option value="">Choose property</option>{analyticsPending.properties.map(property => <option value={property.property_id} key={property.property_id}>{property.name} · {property.account_name}</option>)}</select></Field><Field label="Lead event names" hint="Comma-separated; generate_lead is the recommended GA4 event."><input value={analyticsLeadEvents} onChange={event => setAnalyticsLeadEvents(event.target.value)} list="analytics-event-options"/><datalist id="analytics-event-options">{analyticsEventOptions.map(event => <option key={event.name} value={event.name}/>)}</datalist></Field></div><fieldset className="analytics-account-picker"><legend>Google Ads accounts</legend>{googleAccountsForAnalytics.length ? googleAccountsForAnalytics.map(account => <label key={account.id}><input type="checkbox" checked={analyticsAccountIds.includes(account.id)} onChange={event => setAnalyticsAccountIds(current => event.target.checked ? [...current, account.id] : current.filter(id => id !== account.id))}/><span>{account.name}<small>{account.external_id}</small></span></label>) : <p>No Google Ads accounts are assigned to this client yet.</p>}</fieldset><div className="connection-actions"><button onClick={() => setAnalyticsPending(null)}>Cancel</button><button className="ops-primary" disabled={!analyticsPropertyId || !analyticsAccountIds.length || saveAnalytics.isPending} onClick={() => saveAnalytics.mutate()}>{saveAnalytics.isPending ? 'Saving and queueing backfill…' : 'Save and backfill 30 days'}</button></div></section>}
+    {analyticsPending && <section className="analytics-setup-card"><header><div><span>Google Analytics 4</span><h2>Add a property</h2><p>The existing Google authorization is being reused. Reporting settings are configured once from the client’s Settings tab.</p></div><button aria-label="Close Analytics setup" onClick={() => setAnalyticsPending(null)}><X size={15}/></button></header>{availableAnalyticsProperties.length ? <><div className="connection-fields"><Field label="GA4 property"><select value={analyticsPropertyId} onChange={event => setAnalyticsPropertyId(event.target.value)}><option value="">Choose property</option>{availableAnalyticsProperties.map(property => <option value={property.property_id} key={property.property_id}>{property.name} · {property.account_name}</option>)}</select></Field></div><div className="connection-actions"><button onClick={() => setAnalyticsPending(null)}>Cancel</button><button className="ops-primary" disabled={!analyticsPropertyId || saveAnalytics.isPending} onClick={() => saveAnalytics.mutate()}>{saveAnalytics.isPending ? 'Saving property…' : 'Save property'}</button></div></> : <div className="account-picker-empty">Every property available to this Google account is already connected.</div>}</section>}
 
-    <section className="analytics-connections"><div className="performance-section-head"><div><h2>Web analytics</h2><p>GA4 fills paid landing visits and downstream ecommerce or lead events for Google Ads.</p></div></div>{(analyticsConnections.data || []).length ? analyticsConnections.data.map(connection => <article key={connection.id}><span className="connection-platform analytics"><BarChart3 size={15}/></span><div><strong>{connection.name}</strong><small>{connection.property_name} · Property {connection.property_id} · {connection.client?.name}</small><em>{connection.ad_accounts?.map(account => account.name).join(', ') || 'No accounts assigned'}</em>{connection.last_error && <p>{connection.last_error}</p>}</div><b className={`connection-health ${connection.status}`}>{connection.status}</b>{user?.role === 'admin' && <div className="analytics-row-actions"><button className="connection-icon-action" aria-label={`Reconnect ${connection.name}`} onClick={() => { window.location.href = api.analyticsConnectionUrl({ client_id: connection.client_id, connection_id: connection.id }) }}><RotateCcw size={14}/></button><button className="connection-remove" aria-label={`Remove ${connection.name}`} onClick={() => removeAnalytics.mutate(connection)}><Trash2 size={14}/></button></div>}</article>) : <div className="account-picker-empty">No Google Analytics property connected.</div>}</section>
+    <section className="analytics-connections"><header className="analytics-provider-head"><div className="analytics-provider-title"><span className="connection-platform analytics"><BarChart3 size={17}/></span><div><h2>Google Analytics</h2><p>Client-wide paid and organic reporting, separate from ad attribution.</p></div></div>{user?.role === 'admin' && !analyticsPending && <div className="analytics-connect-control"><select aria-label="Client for Google Analytics" value={analyticsClientId} onChange={event => setAnalyticsClientId(event.target.value)}><option value="">Choose client</option>{clientList.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button disabled={!analyticsClientId || analyticsPreparing} onClick={beginAnalyticsSetup}><Plus size={14}/>{analyticsPreparing ? 'Loading properties…' : selectedClientHasAnalytics ? 'Add property' : 'Connect Google account'}</button></div>}</header>{analyticsGroups.length ? analyticsGroups.map(group => <div className="analytics-client-group" key={group.client?.id || group.properties[0].client_id}><div className="analytics-client-head"><div><strong>{group.client?.name || 'Client'}</strong><small>{group.properties.length} {group.properties.length === 1 ? 'property' : 'properties'} connected</small></div>{user?.role === 'admin' && <button className="analytics-reconnect" onClick={() => { const anchor = group.properties[0]; window.location.href = api.analyticsConnectionUrl({ client_id: anchor.client_id, connection_id: anchor.id }) }}><RotateCcw size={13}/> Reconnect Google account</button>}</div>{group.properties.map(connection => <article key={connection.id}><div><strong>{connection.property_name || connection.name}</strong><small>Property {connection.property_id}</small><em>{connection.is_primary ? 'Primary client reporting property' : 'Available in Client Settings'}</em>{connection.last_error && <p>{connection.last_error}</p>}</div><b className={`connection-health ${connection.status}`}>{connection.status}</b>{user?.role === 'admin' && <button className="connection-remove" aria-label={`Remove ${connection.name}`} onClick={() => removeAnalytics.mutate(connection)}><Trash2 size={14}/></button>}</article>)}</div>) : <div className="account-picker-empty">No Google Analytics properties connected.</div>}</section>
 
     {showConnect && <form className="connection-setup" onSubmit={connect}>
       <div className="connection-wizard-head">

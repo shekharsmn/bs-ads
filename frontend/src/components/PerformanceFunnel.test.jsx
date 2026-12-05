@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import PerformanceFunnel from './PerformanceFunnel'
 
 const funnel = {
-  objective: 'both', source: 'ga4', source_label: 'GA4 sessions and events', cpm: 12.5, ctr: 2,
+  objective: 'both', source: 'meta_ads', source_label: 'Meta attributed', cpm: 12.5, ctr: 2,
   warnings: [],
   modes: {
     ecommerce: { stages: [
@@ -23,11 +23,11 @@ const funnel = {
 describe('PerformanceFunnel', () => {
   it('shows source, rates and unavailable stages without converting them to zero', async () => {
     render(<PerformanceFunnel funnel={funnel} currency="USD"/>)
-    expect(screen.getByText('GA4 sessions and events')).toBeInTheDocument()
+    expect(screen.getByText('Meta attributed')).toBeInTheDocument()
     expect(screen.getByText('Page visits').parentElement).toHaveTextContent('Unavailable')
-    expect(screen.getByText('2% from prior stage')).toBeInTheDocument()
+    expect(screen.getByText('2%', { selector: '.funnel-connector span' })).toBeInTheDocument()
     await userEvent.click(screen.getByRole('tab', { name: 'Leads' }))
-    expect(screen.getByText('0.4% from prior stage')).toBeInTheDocument()
+    expect(screen.getByText('0.4%', { selector: '.funnel-connector span' })).toBeInTheDocument()
     expect(screen.getByText('Leads', { selector: '.funnel-stage-copy span' })).toBeInTheDocument()
   })
 })

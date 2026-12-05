@@ -1,0 +1,55 @@
+.analytics-provider-head,
+.analytics-provider-title,
+.analytics-client-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.analytics-provider-head { padding-bottom: 16px; }
+.analytics-provider-title { justify-content: flex-start; }
+.analytics-provider-title h2 { margin: 0; font-size: 16px; }
+.analytics-provider-title p { margin: 3px 0 0; color: #64748b; font-size: 10px; }
+.analytics-client-group { border-top: 1px solid #e2e8f0; }
+.analytics-client-head { padding: 13px 0 7px; }
+.analytics-client-head strong,
+.analytics-client-head small { display: block; }
+.analytics-client-head strong { font-size: 11px; }
+.analytics-client-head small { margin-top: 2px; color: #94a3b8; font-size: 8px; }
+
+.analytics-reconnect {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: #64748b;
+  font-size: 9px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.analytics-client-group > article {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0 10px 42px;
+}
+
+.analytics-client-group > article + article { border-top: 1px solid #edf1f5; }
+.analytics-client-group > article > div strong,
+.analytics-client-group > article > div small,
+.analytics-client-group > article > div em { display: block; }
+.analytics-client-group > article > div strong { font-size: 12px; }
+.analytics-client-group > article > div small { margin-top: 3px; color: #64748b; font-size: 9px; }
+.analytics-client-group > article > div em { margin-top: 4px; color: #2563eb; font-size: 8px; font-style: normal; }
+.analytics-client-group > article p { margin: 5px 0 0; color: #be123c; font-size: 8px; }
+
+@media (max-width: 700px) {
+  .analytics-provider-head { align-items: stretch; flex-direction: column; }
+  .analytics-connect-control { margin-left: 0; }
+  .analytics-connect-control select { min-width: 0; flex: 1; }
+  .analytics-client-group > article { padding-left: 0; }
+}

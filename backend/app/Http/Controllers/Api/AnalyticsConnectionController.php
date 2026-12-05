@@ -3,8 +3,8 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
-use App\Models\AdAccount;
 use App\Models\AnalyticsConnection;
+use App\Models\Client;
 use App\Services\ClientAccess;
 use App\Services\WorkloadQueue;
 use Carbon\CarbonImmutable;
@@ -19,8 +19,8 @@ class AnalyticsConnectionController extends Controller
         $clientIds = ClientAccess::clientsFor($request->user())->pluck('id');
 
         return AnalyticsConnection::query()->whereIn('client_id', $clientIds)
-            ->with(['client:id,name', 'adAccounts:id,client_id,analytics_connection_id,name,external_id'])
-            ->withCount('adAccounts')->orderBy('name')->get();
+            ->with('client:id,name,primary_analytics_connection_id')->orderBy('name')->get()
+            ->each(fn (AnalyticsConnection $connection) => $connection->setAttribute('is_primary', $connection->client?->primary_analytics_connection_id === $connection->id));
     }
 
     public function pending(Request $request)
@@ -51,6 +51,60 @@ class AnalyticsConnectionController extends Controller
         ])->filter(fn ($row) => filled($row['name']))->sortByDesc('count')->values()];
     }
 
+    public function prepareProperty(Request $request)
+    {
+        $data = $request->validate(['client_id' => 'required|integer|exists:clients,id']);
+        $connection = AnalyticsConnection::query()->where('client_id', $data['client_id'])->oldest()->first();
+        abort_unless($connection, 404, 'Connect Google Analytics once before adding a property.');
+
+        $token = Http::asForm()->timeout(20)->post('https://oauth2.googleapis.com/token', [
+            'client_id' => config('google_ads.client_id'),
+            'client_secret' => config('google_ads.client_secret'),
+            'refresh_token' => $connection->credentials['refresh_token'] ?? '',
+            'grant_type' => 'refresh_token',
+        ]);
+        if (! $token->successful()) {
+            $message = $token->json('error') === 'invalid_grant'
+                ? 'Google Analytics authorization has expired. Reconnect the Google account once, then add the property.'
+                : 'Google Analytics authorization could not be refreshed. Reconnect the Google account and try again.';
+
+            return response()->json(['message' => $message, 'reconnect_required' => true], 409);
+        }
+
+        $accessToken = (string) $token->json('access_token', '');
+        $summary = Http::withToken($accessToken)->timeout(20)
+            ->get('https://analyticsadmin.googleapis.com/v1beta/accountSummaries', ['pageSize' => 200]);
+        if (! $summary->successful()) {
+            return response()->json([
+                'message' => $summary->status() === 403
+                    ? 'Google denied Analytics property discovery. Confirm that the Google user can access the property and that the Analytics Admin API is enabled.'
+                    : 'Google Analytics properties could not be loaded. Try again.',
+            ], 422);
+        }
+
+        $properties = collect($summary->json('accountSummaries', []))->flatMap(fn (array $account) =>
+            collect($account['propertySummaries'] ?? [])->map(fn (array $property) => [
+                'property_id' => str_replace('properties/', '', (string) ($property['property'] ?? '')),
+                'name' => $property['displayName'] ?? 'Untitled property',
+                'account_name' => $account['displayName'] ?? null,
+            ])
+        )->filter(fn (array $property) => $property['property_id'] !== '')->values()->all();
+        $pending = [
+            'refresh_token' => $connection->credentials['refresh_token'],
+            'access_token' => $accessToken,
+            'client_id' => (int) $data['client_id'],
+            'connection_id' => $connection->id,
+            'properties' => $properties,
+        ];
+        Cache::put('analytics_oauth_pending:'.$request->user()->id, $pending, now()->addMinutes(20));
+
+        return [
+            'client_id' => $pending['client_id'],
+            'connection_id' => $pending['connection_id'],
+            'properties' => $pending['properties'],
+        ];
+    }
+
     public function store(Request $request, WorkloadQueue $queue)
     {
         $cacheKey = 'analytics_oauth_pending:'.$request->user()->id;
@@ -59,17 +113,9 @@ class AnalyticsConnectionController extends Controller
         $data = $request->validate([
             'property_id' => 'required|string|max:32',
             'name' => 'nullable|string|max:255',
-            'ad_account_ids' => 'required|array|min:1',
-            'ad_account_ids.*' => 'integer|exists:ad_accounts,id',
-            'lead_events' => 'sometimes|array|max:20',
-            'lead_events.*' => 'string|max:100',
         ]);
         $property = collect($pending['properties'])->firstWhere('property_id', $data['property_id']);
         abort_unless($property, 422, 'Selected property is not available to this Google account.');
-        $accounts = AdAccount::query()->whereIn('id', $data['ad_account_ids'])->where('client_id', $pending['client_id'])
-            ->where('platform', 'google')->get();
-        abort_unless($accounts->count() === count(array_unique($data['ad_account_ids'])), 422, 'All assigned accounts must be Google Ads accounts for the selected client.');
-
         $metadata = Http::withToken($pending['access_token'])->timeout(20)
             ->get('https://analyticsadmin.googleapis.com/v1beta/properties/'.$data['property_id']);
         $metadata->throw();
@@ -79,44 +125,39 @@ class AnalyticsConnectionController extends Controller
                 'name' => ($data['name'] ?? null) ?: ($property['name'].' GA4'), 'property_name' => $property['name'],
                 'timezone' => $metadata->json('timeZone'), 'currency' => $metadata->json('currencyCode'),
                 'credentials' => ['refresh_token' => $pending['refresh_token']],
-                'lead_events' => $data['lead_events'] ?? ['generate_lead'], 'status' => 'pending', 'last_error' => null,
+                'lead_events' => null, 'status' => 'pending', 'last_error' => null,
             ]
         );
-        AdAccount::query()->where('analytics_connection_id', $connection->id)->whereNotIn('id', $accounts->pluck('id'))->update(['analytics_connection_id' => null]);
-        AdAccount::query()->whereIn('id', $accounts->pluck('id'))->update(['analytics_connection_id' => $connection->id]);
+        $client = Client::findOrFail($pending['client_id']);
+        if (! $client->primary_analytics_connection_id) {
+            $client->update(['primary_analytics_connection_id' => $connection->id]);
+        }
         $end = CarbonImmutable::now()->subDay()->toDateString();
         $start = CarbonImmutable::parse($end)->subDays(29)->toDateString();
-        foreach ($accounts as $account) {
-            $queue->collection($account->id, $start, $end, refresh: 'analytics-'.$connection->id);
-        }
+        if ($client->primary_analytics_connection_id === $connection->id) $queue->clientAnalytics($client->id, $start, $end, refresh: 'analytics-'.$connection->id);
         Cache::forget($cacheKey);
 
-        return response()->json($connection->load('adAccounts:id,client_id,analytics_connection_id,name,external_id'), 201);
+        return response()->json($connection->setAttribute('is_primary', $client->primary_analytics_connection_id === $connection->id), 201);
     }
 
-    public function update(Request $request, AnalyticsConnection $analyticsConnection, WorkloadQueue $queue)
+    public function update(Request $request, AnalyticsConnection $analyticsConnection)
     {
         $data = $request->validate([
             'name' => 'sometimes|string|max:255',
-            'lead_events' => 'sometimes|array|max:20', 'lead_events.*' => 'string|max:100',
-            'ad_account_ids' => 'sometimes|array|min:1', 'ad_account_ids.*' => 'integer|exists:ad_accounts,id',
         ]);
-        $analyticsConnection->update(collect($data)->except('ad_account_ids')->all());
-        if (isset($data['ad_account_ids'])) {
-            $accounts = AdAccount::query()->whereIn('id', $data['ad_account_ids'])->where('client_id', $analyticsConnection->client_id)->where('platform', 'google')->get();
-            abort_unless($accounts->count() === count(array_unique($data['ad_account_ids'])), 422, 'All assigned accounts must belong to this client.');
-            AdAccount::query()->where('analytics_connection_id', $analyticsConnection->id)->whereNotIn('id', $accounts->pluck('id'))->update(['analytics_connection_id' => null]);
-            AdAccount::query()->whereIn('id', $accounts->pluck('id'))->update(['analytics_connection_id' => $analyticsConnection->id]);
-            foreach ($accounts as $account) {
-                $queue->collection($account->id, refresh: 'analytics-update-'.$analyticsConnection->id);
-            }
-        }
+        $analyticsConnection->update($data);
 
-        return $analyticsConnection->fresh()->load('adAccounts:id,client_id,analytics_connection_id,name,external_id');
+        return $analyticsConnection->fresh();
     }
 
     public function destroy(AnalyticsConnection $analyticsConnection)
     {
+        $client = $analyticsConnection->client;
+        if ($client?->primary_analytics_connection_id === $analyticsConnection->id) {
+            $replacement = AnalyticsConnection::query()->where('client_id', $client->id)->where('id', '!=', $analyticsConnection->id)->oldest()->first();
+            abort_if($replacement, 422, 'Choose another primary property in Client Settings before removing this property.');
+            $client->update(['primary_analytics_connection_id' => null]);
+        }
         $analyticsConnection->delete();
 
         return response()->noContent();

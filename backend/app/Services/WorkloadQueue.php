@@ -3,8 +3,10 @@
 namespace App\Services;
 
 use App\Jobs\CollectAccountMetricsJob;
+use App\Jobs\CollectClientAnalyticsJob;
 use App\Jobs\QueueHeartbeatJob;
 use App\Models\AdAccount;
+use App\Models\Client;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -12,6 +14,18 @@ use Illuminate\Support\Facades\Queue;
 
 final class WorkloadQueue
 {
+    public function clientAnalytics(int $client, ?string $start = null, ?string $end = null, ?string $refresh = null, bool $sync = false): bool
+    {
+        if (! Client::query()->whereKey($client)->whereNotNull('primary_analytics_connection_id')->exists()) return false;
+        $job = new CollectClientAnalyticsJob($client, $start, $end, $refresh);
+        if ($sync) {
+            CollectClientAnalyticsJob::dispatchSync($client, $start, $end, $refresh);
+        } else {
+            dispatch($job);
+        }
+        return true;
+    }
+
     public function collection(int $account, ?string $start = null, ?string $end = null, ?string $refresh = null, bool $sync = false, bool $rerunIfActive = false): bool
     {
         $job = new CollectAccountMetricsJob($account, $start, $end, $refresh);
@@ -111,6 +125,10 @@ final class WorkloadQueue
             (! is_int($fields['adAccountId'] ?? null) || ! array_key_exists('startDate', $fields) || ! array_key_exists('endDate', $fields) ||
                 ($fields['startDate'] !== null && ! is_string($fields['startDate'])) ||
                 ($fields['endDate'] !== null && ! is_string($fields['endDate'])))) {
+            return null;
+        }
+        if ($class === CollectClientAnalyticsJob::class &&
+            (! is_int($fields['clientId'] ?? null) || ! array_key_exists('startDate', $fields) || ! array_key_exists('endDate', $fields))) {
             return null;
         }
 

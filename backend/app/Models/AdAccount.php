@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 
 class AdAccount extends Model
 {
-    protected $fillable = ['client_id', 'platform_connection_id', 'analytics_connection_id', 'platform', 'external_id', 'manager_external_id', 'name', 'currency', 'timezone', 'status', 'reporting_objective', 'target_costs', 'monthly_budget', 'last_collected_at', 'last_error'];
+    protected $fillable = ['client_id', 'platform_connection_id', 'platform', 'external_id', 'manager_external_id', 'name', 'currency', 'timezone', 'status', 'reporting_objective', 'target_costs', 'monthly_budget', 'last_collected_at', 'last_error'];
 
     protected $appends = ['effective_reporting_objective'];
 
@@ -30,11 +30,6 @@ class AdAccount extends Model
     public function connection()
     {
         return $this->belongsTo(PlatformConnection::class, 'platform_connection_id');
-    }
-
-    public function analyticsConnection()
-    {
-        return $this->belongsTo(AnalyticsConnection::class);
     }
 
     public function campaigns()

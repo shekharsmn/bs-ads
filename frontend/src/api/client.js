@@ -73,6 +73,7 @@ export const api = {
   getAnalyticsConnections: () => client.get('/api/analytics-connections'),
   analyticsConnectionUrl: (data) => `/api/analytics-connections/google/redirect?${new URLSearchParams(data)}`,
   getAnalyticsOAuthPending: () => client.get('/api/analytics-connections/oauth-pending'),
+  prepareAnalyticsPropertySetup: (data) => client.post('/api/analytics-connections/property-setup', data),
   getAnalyticsPendingEvents: (propertyId) => client.get('/api/analytics-connections/oauth-pending/events', { params: { property_id: propertyId } }),
   createAnalyticsConnection: (data) => client.post('/api/analytics-connections', data),
   updateAnalyticsConnection: (id, data) => client.put(`/api/analytics-connections/${id}`, data),

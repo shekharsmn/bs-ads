@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Services\WorkloadQueue;
 use App\Models\AdAccount;
+use App\Models\Client;
 use Illuminate\Console\Command;
 
 class DispatchPerformanceHeartbeat extends Command
@@ -20,7 +21,11 @@ class DispatchPerformanceHeartbeat extends Command
                 $count += (int) $queue->collection($account->id, sync: $this->option('sync'));
             }
         });
-        $this->info("Dispatched $count account collection job(s).");
+        $analyticsCount = 0;
+        Client::query()->where('active', true)->whereNotNull('primary_analytics_connection_id')->orderBy('id')->chunkById(100, function ($clients) use (&$analyticsCount, $queue) {
+            foreach ($clients as $client) $analyticsCount += (int) $queue->clientAnalytics($client->id, sync: $this->option('sync'));
+        });
+        $this->info("Dispatched $count account collection job(s) and $analyticsCount client analytics job(s).");
 
         return self::SUCCESS;
     }

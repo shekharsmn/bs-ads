@@ -2,6 +2,7 @@ import { fireEvent, render, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { buildAccountAssignmentPayload, hasCompleteAccountAssignments } from '../lib/accountAssignments'
 import { connectionErrorGuidance, discoveryErrorMessage } from '../lib/connectionErrors'
+import { groupAnalyticsConnections, hasAnalyticsConnection } from '../lib/analyticsConnections'
 import { ConnectionSetupGuide } from './ConnectionsPage'
 
 describe('connection setup guidance', () => {
@@ -87,5 +88,26 @@ describe('discovered account assignments', () => {
       timezone: 'Asia/Dubai',
       reporting_objective: null,
     }])
+  })
+})
+
+describe('Google Analytics connection hierarchy', () => {
+  const properties = [
+    { id: 1, client_id: 7, property_id: '1001', client: { id: 7, name: 'Acme' } },
+    { id: 2, client_id: 7, property_id: '1002', client: { id: 7, name: 'Acme' } },
+    { id: 3, client_id: 8, property_id: '2001', client: { id: 8, name: 'Other' } },
+  ]
+
+  it('treats an existing property as a reusable client authorization', () => {
+    expect(hasAnalyticsConnection(properties, '7')).toBe(true)
+    expect(hasAnalyticsConnection(properties, '9')).toBe(false)
+  })
+
+  it('groups connected properties beneath one client connection', () => {
+    const groups = groupAnalyticsConnections(properties)
+
+    expect(groups).toHaveLength(2)
+    expect(groups[0].client.name).toBe('Acme')
+    expect(groups[0].properties.map(property => property.property_id)).toEqual(['1001', '1002'])
   })
 })

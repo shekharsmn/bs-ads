@@ -1,0 +1,25 @@
+@media (min-width: 761px) {
+  .performance-funnel-head { align-items: center; padding: 14px 18px; }
+  .performance-funnel-head h2 { font-size: 16px; }
+  .performance-funnel-meta { flex-wrap: wrap; justify-content: flex-end; }
+  .performance-funnel-inline-metrics { display: flex; gap: 14px; }
+  .performance-funnel-inline-metrics span { display: flex; align-items: baseline; gap: 5px; }
+  .performance-funnel-inline-metrics small { color: #8491a4; font-size: 7px; font-weight: 800; text-transform: uppercase; }
+  .performance-funnel-inline-metrics b { color: #243047; font-size: 11px; }
+  .performance-funnel-stages { display: flex; align-items: stretch; padding: 14px 18px 16px; }
+  .performance-funnel-step { display: flex; min-width: 0; flex: 1; align-items: stretch; }
+  .performance-funnel-step article { grid-template-columns: 1fr; width: auto !important; min-width: 0; min-height: 92px; flex: 1; padding: 11px 12px 10px 15px; }
+  .performance-funnel-step dl { gap: 10px; justify-content: flex-start; }
+  .performance-funnel-step dl div { text-align: left; }
+  .funnel-stage-copy strong { font-size: 17px; }
+  .funnel-connector { width: 56px; height: auto; flex: none; flex-direction: column; justify-content: center; padding: 0; text-align: center; }
+  .funnel-connector span { font-size: 8px; }
+}
+
+@media (max-width: 760px) {
+  .performance-funnel-inline-metrics { display: flex; gap: 16px; }
+  .performance-funnel-inline-metrics span { display: flex; align-items: baseline; gap: 5px; }
+  .performance-funnel-inline-metrics small { color: #8491a4; font-size: 7px; }
+  .performance-funnel-stages { display: grid; }
+  .funnel-connector svg { transform: rotate(90deg); }
+}
