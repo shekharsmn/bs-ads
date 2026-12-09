@@ -66,7 +66,11 @@ jobs:
       - run: npx playwright install --with-deps chromium
         if: matrix.directory == 'frontend'
         working-directory: frontend
-      - run: npm run test:e2e -- e2e/shopify-commerce.spec.js --workers=1
+      - name: Build embedded Shopify assets for browser checks
+        if: matrix.directory == 'frontend'
+        run: npm ci --prefix ../shopify-app && npm run build --prefix ../shopify-app
+        working-directory: frontend
+      - run: npm run test:e2e -- e2e/shopify-commerce.spec.js e2e/shopify-embedded-reporting.spec.js --workers=1
         if: matrix.directory == 'frontend'
         working-directory: frontend
         env:
