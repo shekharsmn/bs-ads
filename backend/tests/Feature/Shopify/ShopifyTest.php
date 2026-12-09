@@ -589,4 +589,119 @@ class ShopifyTest extends TestCase
         $this->assertFalse(\App\Http\Middleware\AgencyStatefulRequests::fromFrontend($embedded));
         $this->assertTrue(\App\Http\Middleware\AgencyStatefulRequests::fromFrontend($agency));
     }
+
+    private function reportingOrder(Store $store, Installation $install, string $net, array $flags = [], string $currency = 'INR', string $activity = '2026-12-09 10:00:00'): Order
+    {
+        $order = Order::create($flags + ['store_id' => $store->id, 'install_id' => $install->id,
+            'gid' => 'gid://shopify/Order/'.(Order::count() + 10000), 'placed_at' => $activity,
+            'source_updated_at' => now(), 'sales_key' => 'ready-snapshot', 'sync_state' => 'ready']);
+        Sale::create(['store_id' => $store->id, 'order_id' => $order->id, 'install_id' => $install->id,
+            'gid' => 'gid://shopify/Sale/'.$order->id, 'sync_key' => 'ready-snapshot', 'agreement_gid' => 'agreement',
+            'happened_at' => $activity, 'line_type' => 'PRODUCT', 'action_type' => str_starts_with($net, '-') ? 'RETURN' : 'ORDER',
+            'currency' => $currency, 'amount' => $net, 'tax' => '0', 'discount' => '0', 'net' => $net]);
+
+        return $order;
+    }
+
+    public function test_explicit_test_order_modes_sum_distinct_same_day_orders_and_keep_defaults(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $this->reportingOrder($store, $install, '39.250000', ['financial_status' => 'PENDING']);
+        $this->reportingOrder($store, $install, '60.750000');
+        $this->reportingOrder($store, $install, '25.125000', ['test' => true]);
+        $this->reportingOrder($store, $install, '4.875000', ['test' => true]);
+        $input = ['period' => 'custom', 'from' => '2026-12-09', 'to' => '2026-12-09'];
+        foreach ([false, true] as $development) {
+            $store->update(['is_development' => $development]);
+            foreach ([null, '0', '1'] as $mode) {
+                $included = $mode === null ? $development : $mode === '1';
+                $report = app(CommerceReadService::class)->report($store->fresh(), $input + ($mode === null ? [] : ['include_test_orders' => $mode]));
+                $this->assertSame($included ? 4 : 2, $report['orders']);
+                $this->assertSame(['regular' => 2, 'test' => 2, 'excluded_test' => $included ? 0 : 2], $report['order_counts']);
+                $this->assertSame($included, $report['filters']['include_test_orders']);
+                $this->assertSame($included, $report['coverage']['test_orders_included']);
+                $this->assertSame($included ? '130.000000' : '100.000000', $report['revenue'][0]['net_sales']);
+                $this->assertSame($report['revenue'][0]['net_sales'], $report['trend'][0]['revenue']['INR']);
+            }
+        }
+        $this->assertSame(4, Order::count());
+        Http::assertNothingSent();
+    }
+
+    public function test_filter_counts_and_activity_dates_keep_status_currency_and_snapshot_rules(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $store->update(['timezone' => 'America/New_York', 'history_complete' => false]);
+        $this->reportingOrder($store, $install, '1.234000', ['test' => true], 'KWD', '2026-03-08 05:00:00');
+        $this->reportingOrder($store, $install, '2.000000', [], 'JPY', '2026-03-09 03:59:59');
+        $this->reportingOrder($store, $install, '999.000000', [], 'INR', '2026-03-09 04:00:00');
+        $this->reportingOrder($store, $install, '999.000000', ['deleted' => true], 'USD', '2026-03-08 06:00:00');
+        $old = $this->reportingOrder($store, $install, '-5.125000', ['test' => true, 'placed_at' => '2026-02-01 12:00:00', 'financial_status' => 'REFUNDED'], 'INR', '2026-03-08 10:00:00');
+        $this->reportingOrder($store, $install, '0', ['test' => true, 'cancelled_at' => now()], 'INR', '2026-03-08 11:00:00');
+        Sale::create(['store_id' => $store->id, 'order_id' => $old->id, 'install_id' => $install->id,
+            'gid' => 'unfinished', 'sync_key' => 'partial', 'agreement_gid' => 'agreement', 'happened_at' => '2026-03-08 10:00:00',
+            'line_type' => 'PRODUCT', 'action_type' => 'ORDER', 'currency' => 'INR', 'amount' => '999', 'tax' => '0', 'discount' => '0', 'net' => '999']);
+        $input = ['period' => 'custom', 'from' => '2026-03-08', 'to' => '2026-03-08'];
+        $read = app(CommerceReadService::class);
+        $off = $read->report($store, $input + ['include_test_orders' => '0']);
+        $on = $read->report($store, $input + ['include_test_orders' => '1']);
+        $this->assertSame(1, $off['orders']);
+        $this->assertSame(2, $on['orders']);
+        $this->assertSame(['regular' => 1, 'test' => 1, 'excluded_test' => 1], $off['order_counts']);
+        $this->assertSame(['JPY' => '2.000000'], array_column($off['revenue'], 'net_sales', 'currency'));
+        $this->assertSame(['INR' => '-5.125000', 'JPY' => '2.000000', 'KWD' => '1.234000'], array_column($on['revenue'], 'net_sales', 'currency'));
+        $this->assertSame('2026-03-08', $on['trend'][0]['date']);
+        $this->assertFalse($on['coverage']['complete']);
+        $this->assertContains('Historical import is incomplete.', $on['warnings']);
+    }
+
+    public function test_merchant_and_agency_reporting_match_and_bad_modes_are_rejected(): void
+    {
+        [$client, $app, $store, $install] = $this->fixture();
+        $this->reportingOrder($store, $install, '25', ['test' => true]);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $base = 'period=custom&from=2026-12-09&to=2026-12-09';
+        foreach ([false, true] as $development) {
+            $store->update(['is_development' => $development]);
+            foreach (['', '&include_test_orders=0', '&include_test_orders=1'] as $mode) {
+                $headers = ['Authorization' => 'Bearer '.$this->jwt($app), 'X-Shopify-Registration' => 'pilot'];
+                $merchant = $this->withHeaders($headers)->getJson('/api/shopify/embedded/report?'.$base.$mode)->assertOk()->json();
+                $agency = $this->actingAs($admin)->getJson("/api/clients/{$client->id}/shopify/report?".$base.$mode)->assertOk()->json();
+                $summary = $this->getJson('/api/commerce/summary?'.$base.$mode)->assertOk()->json('stores.0');
+                foreach (['orders', 'order_counts', 'filters', 'revenue', 'trend'] as $key) {
+                    $this->assertSame($merchant[$key], $agency[$key]);
+                    $this->assertSame($merchant[$key], $summary[$key]);
+                }
+                if ($mode === '') $this->assertSame($development ? 1 : 0, $agency['orders']);
+            }
+        }
+        foreach (['true', 'false', '2', '', 'null', '1&include_test_orders[]=0'] as $invalid) {
+            $this->getJson("/api/clients/{$client->id}/shopify/report?".$base.'&include_test_orders='.$invalid)
+                ->assertUnprocessable()->assertJsonValidationErrors('include_test_orders');
+        }
+    }
+
+    public function test_expired_embedded_identity_is_rejected_with_safe_read_recovery_hint(): void
+    {
+        [, $app] = $this->fixture();
+        $this->freezeTime();
+        $jwt = $this->jwt($app);
+        $this->travel(61)->seconds();
+        \Illuminate\Support\Facades\Log::spy();
+        $headers = ['Authorization' => 'Bearer '.$jwt, 'X-Shopify-Registration' => 'pilot'];
+        $response = $this->withHeaders($headers)->getJson('/api/shopify/embedded/report')
+            ->assertUnauthorized()->assertJsonPath('message', 'invalid_identity')
+            ->assertHeader('X-Shopify-Token-Expired', '1');
+        $requestId = $response->headers->get('X-Request-ID');
+        $this->assertNotEmpty($requestId);
+        \Illuminate\Support\Facades\Log::shouldHaveReceived('notice')->with('Shopify embedded authentication rejected', \Mockery::on(
+            fn ($context) => $context === ['request_id' => $requestId, 'registration_id' => $app->id, 'reason' => 'expired', 'method' => 'GET', 'path' => 'api/shopify/embedded/report']
+        ));
+        $this->withHeaders(['Authorization' => 'Bearer '.$this->jwt($app), 'X-Shopify-Registration' => 'pilot'])
+            ->getJson('/api/shopify/embedded/report')->assertOk();
+        $this->withHeaders(['Authorization' => 'Bearer '.$this->jwt($app, ['aud' => 'other-app']), 'X-Shopify-Registration' => 'pilot'])
+            ->getJson('/api/shopify/embedded/report')->assertUnauthorized()->assertHeaderMissing('X-Shopify-Token-Expired');
+        $this->withHeaders(['Authorization' => 'Bearer '.$jwt.'tampered', 'X-Shopify-Registration' => 'pilot'])
+            ->getJson('/api/shopify/embedded/report')->assertUnauthorized()->assertHeaderMissing('X-Shopify-Token-Expired');
+    }
 }

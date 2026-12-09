@@ -19,11 +19,11 @@ final class Identity
     public function verify(string $jwt, AppRegistration $app): array
     {
         if (strlen($jwt) > 16384) {
-            throw new ShopifyException('invalid_identity');
+            throw new ShopifyException('invalid_identity', diagnostic: 'token_size');
         }
         $parts = explode('.', $jwt);
         if (count($parts) !== 3) {
-            throw new ShopifyException('invalid_identity');
+            throw new ShopifyException('invalid_identity', diagnostic: 'token_format');
         }
         $decode = static function ($value) {
             $raw = base64_decode(strtr($value, '-_', '+/'), true);
@@ -37,19 +37,22 @@ final class Identity
         if (! $valid && $app->previous_secret) {
             $valid = hash_equals(rtrim(strtr(base64_encode(hash_hmac('sha256', $parts[0].'.'.$parts[1], $app->previous_secret, true)), '+/', '-_'), '='), $parts[2]);
         }
-        if (($header['alg'] ?? null) !== 'HS256' || ! $valid || ! is_array($claims)) {
-            throw new ShopifyException('invalid_identity');
+        if (! is_array($header) || ($header['alg'] ?? null) !== 'HS256' || ! $valid || ! is_array($claims)) {
+            throw new ShopifyException('invalid_identity', diagnostic: 'signature_or_format');
         }
         $now = now()->timestamp;
-        if (($claims['aud'] ?? null) !== $app->client_key || ! is_numeric($claims['exp'] ?? null) || $claims['exp'] <= $now ||
+        if (($claims['aud'] ?? null) !== $app->client_key || ! is_numeric($claims['exp'] ?? null) ||
             ! is_numeric($claims['nbf'] ?? null) || $claims['nbf'] > $now + 5 || ! is_numeric($claims['iat'] ?? null) || $claims['iat'] > $now + 5 ||
-            $claims['exp'] - $claims['iat'] > 300 || ! is_string($claims['sub'] ?? null)) {
-            throw new ShopifyException('invalid_identity');
+            $claims['exp'] - $claims['iat'] > 300 || $claims['exp'] <= $claims['iat'] || ! is_string($claims['sub'] ?? null)) {
+            throw new ShopifyException('invalid_identity', diagnostic: 'claims');
         }
         $dest = $claims['dest'] ?? '';
         $domain = self::domain((string) parse_url($dest, PHP_URL_HOST));
         if ($dest !== 'https://'.$domain || ($claims['iss'] ?? '') !== 'https://'.$domain.'/admin') {
-            throw new ShopifyException('invalid_identity');
+            throw new ShopifyException('invalid_identity', diagnostic: 'destination');
+        }
+        if ($claims['exp'] <= $now) {
+            throw new ShopifyException('invalid_identity', diagnostic: 'expired');
         }
 
         return ['domain' => $domain, 'staff_id' => $claims['sub']];
