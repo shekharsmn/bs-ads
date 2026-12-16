@@ -617,6 +617,7 @@ class Collector:
         self.batches = 0
         self.rejected = 0
         self.ad_meta: dict = {}  # ad id -> what a --details request needs from the ad itself
+        self.on_progress = None
 
     @property
     def full(self) -> bool:
@@ -634,6 +635,8 @@ class Collector:
                 self.has_next_page = batch.has_next_page
             for ad in batch.ads:
                 if self.full:
+                    if self.on_progress:
+                        self.on_progress()
                     return added
                 ad_id = ad.get("ad_archive_id")
                 if ad_id in self.seen:
@@ -652,4 +655,6 @@ class Collector:
                                        "political": "POLITICAL" in (ad.get("categories") or []),
                                        "aaa_eligible": ad.get("is_aaa_eligible") if isinstance(ad.get("is_aaa_eligible"), bool) else None}
                 added += 1
+        if self.on_progress:
+            self.on_progress()
         return added

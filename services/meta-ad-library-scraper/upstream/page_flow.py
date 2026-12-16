@@ -37,6 +37,10 @@ boundary.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import os
+import time
+import json
 import logging as _logging
 from dataclasses import asdict, dataclass, field
 from pathlib import Path as _Path
@@ -51,6 +55,7 @@ import proxy_pool as _proxies
 from captcha_solver import detect_from_html
 from output_writer import EXIT_REMOTE_API_ERROR as _EXIT_REMOTE_API_ERROR
 from output_writer import Product
+from output_writer import _atomic_text
 from output_writer import finish_run as _finish_run
 from output_writer import write_failed_attempt as _write_failed_attempt
 from proxy_pool import is_proxy_dead_error as _is_proxy_dead_error, redact_credentials as _redact
@@ -112,6 +117,7 @@ class SearchOutcome:
     stop: Optional[str] = None      # limit | end | stalled | no_scroll | empty
     details: Optional[str] = None   # with --details: done | rate_limited | no_request | unsupported | error
     details_read: int = 0
+    recovery_attempts: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -250,20 +256,35 @@ async def _wait_for_paint(session: PageSession) -> tuple:
     search looked 2s after load was still neither the library's shell nor
     anything else, and the same search a minute later painted normally —
     a verdict from the first look called that a block."""
-    html = await session.content()
+    html = await _content(session)
     state = ap.page_state(html, final_url=await session.current_url())
     waited = 0.0
     while (state in ("loading", "parse_error") and waited < PAINT_WAIT_S) or (state == "unknown" and waited < UNKNOWN_WAIT_S):
         await session.wait(POLL_S)
         waited += POLL_S
-        try:
-            html = await session.content()
-        except Exception:  # noqa: BLE001 — mid-navigation
-            continue
+        html = await _content(session)
         state = ap.page_state(html, final_url=await session.current_url())
     if waited and state in ("content", "empty"):
         _log.info("Results painted after %.0fs.", waited)
     return state, html
+
+
+async def _content(session: PageSession) -> str:
+    """Only retry the known navigation race, never arbitrary browser errors."""
+    for attempt in range(3):
+        try:
+            return await session.content()
+        except Exception as exc:
+            if "page is navigating" not in str(exc).lower() or attempt == 2:
+                raise
+            await session.wait(0.5)
+
+
+def _checkpoint(collector, args) -> None:
+    if os.environ.get("AD_LIBRARY_DEADLINE_AT"):
+        with _atomic_text(f"{args.out}.checkpoint.json") as stream:
+            json.dump({"ads": [asdict(row) for row in collector.rows], "total_results": collector.total,
+                       "recovery_attempts": getattr(collector, "recovery_attempts", 0)}, stream)
 
 
 async def _scroll(engine: Engine, session: PageSession, collector: ap.Collector, outcome: SearchOutcome) -> None:
@@ -286,7 +307,8 @@ async def _scroll(engine: Engine, session: PageSession, collector: ap.Collector,
                   height > RENDERED_MIN_HEIGHT_PX else "The result list was still not drawn after %.0fs — scrolling anyway.",
                   waited)
     page = 0
-    while not collector.full and collector.has_next_page is not False and outcome.scrolls < max_scrolls:
+    initial_scrolls = outcome.scrolls
+    while not collector.full and collector.has_next_page is not False and outcome.scrolls - initial_scrolls < max_scrolls:
         if _meter.exceeded():
             break  # --proxy-budget-mb: no further scroll batch through the proxy
         await session.scroll_to_bottom()
@@ -365,6 +387,7 @@ async def _details(engine: Engine, args, session: PageSession, collector: ap.Col
         if fields and ad_id in by_id:
             _apply_details(by_id.pop(ad_id), fields)
             outcome.details_read += 1
+            _checkpoint(collector, args)
     for row in [r for r in collector.rows if r.ad_id in by_id]:
         meta = collector.ad_meta.get(row.ad_id) or {}
         data = ap.details_request(form, ad_id=row.ad_id, page_id=meta.get("page_id") or row.advertiser_page_id or "",
@@ -398,6 +421,7 @@ async def _details(engine: Engine, args, session: PageSession, collector: ap.Col
             return
         _apply_details(row, fields)
         outcome.details_read += 1
+        _checkpoint(collector, args)
     outcome.details = "done"
 
 
@@ -463,13 +487,29 @@ async def fetch_search(engine: Engine, args, url: str, index: int, proxy_pool) -
             _Path(_dump_path(args.out, index)).write_text(html, encoding="utf-8")
 
         collector = ap.Collector(region=ap.url_region(url), limit=args.max_results)
+        collector.on_progress = lambda: _checkpoint(collector, args)
         if state == "content":
             collector.add(ap.page_batches(html), page=0)
             for body in await session.take_responses():  # a batch that arrived while the page painted
                 collector.add(ap.response_batches(body), page=0)
             await _scroll(engine, session, collector, outcome)
+            if outcome.stop == "stalled" and os.environ.get("AD_LIBRARY_RECOVERY_ALLOWED", "1") == "1":
+                outcome.recovery_attempts = 1
+                collector.recovery_attempts = 1
+                _checkpoint(collector, args)
+                _log.info("Pagination recovery: retaining %d ads.", len(collector.rows))
+                await session.goto(ap.fetch_url(url))
+                recovery_state, recovery_html = await _wait_for_paint(session)
+                if recovery_state == "content":
+                    collector.has_next_page = None
+                    collector.add(ap.page_batches(recovery_html), page=0)
+                    for body in await session.take_responses():
+                        collector.add(ap.response_batches(body), page=0)
+                    outcome.failure = None
+                    await _scroll(engine, session, collector, outcome)
             if getattr(args, "details", False):
                 await _details(engine, args, session, collector, outcome)
+                _checkpoint(collector, args)
         elif state == "empty":
             _log.info("%s: the library has no ads for this search.", url)
             collector.has_next_page = False
@@ -542,7 +582,16 @@ async def run(engine: Engine, args, *, urls: List[str], proxy_pool, client, star
     outcomes: List[SearchOutcome] = []
     consecutive_blocks = 0
     for i, url in enumerate(urls, 1):
-        outcome = await fetch_search(engine, args, url, i, proxy_pool)
+        deadline = float(os.environ.get("AD_LIBRARY_DEADLINE_AT", "0"))
+        if deadline:
+            try:
+                outcome = await asyncio.wait_for(fetch_search(engine, args, url, i, proxy_pool), max(0.01, deadline - time.time() - 3))
+            except asyncio.TimeoutError:
+                # The service reads the atomic checkpoint after process cleanup.
+                _log.warning("Scrape deadline reached; retaining the checkpoint.")
+                return _EXIT_REMOTE_API_ERROR
+        else:
+            outcome = await fetch_search(engine, args, url, i, proxy_pool)
         outcomes.append(outcome)
         consecutive_blocks = consecutive_blocks + 1 if outcome.blocked else 0
         stop = (outcome.failure == "proxy_pool_exhausted" or getattr(engine, "fatal", None) or _meter.exceeded()
@@ -578,7 +627,7 @@ def finish_searches(args, outcomes: List[SearchOutcome], *, engine_name: str, ur
             failures.append({"url": o.url, "reason": o.failure or "blocked"})
     searches = [{"url": o.url, "state": o.state, "rows": len(o.rows), "total_results": o.total_results,
                  "has_next_page": o.has_next_page, "scrolls": o.scrolls, "stop": o.stop or o.failure,
-                 "details": o.details, "details_read": o.details_read}
+                 "details": o.details, "details_read": o.details_read, "recovery_attempts": o.recovery_attempts}
                 for o in outcomes]
     totals = [o.total_results for o in outcomes if o.total_results is not None]
     return finish(args, products=products, blocked=any(o.blocked for o in outcomes),

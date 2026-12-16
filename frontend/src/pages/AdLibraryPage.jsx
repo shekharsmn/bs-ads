@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, Navigate, useSearchParams } from 'react-router-dom'
 import { Check as CheckIcon, Clock3, Copy, ExternalLink, LibraryBig, LoaderCircle, Play, PlayCircle, Plus, RefreshCw, Search, Star, Trash2, X } from 'lucide-react'
 import { api } from '../api/client'
@@ -31,6 +31,9 @@ export default function AdLibraryPage() {
   const [results, setResults] = useState({ data: [], current_page: 1, last_page: 1, total: 0, raw_total: 0, duplicate_count: 0 })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [resultsError, setResultsError] = useState('')
+  const [resultsLoading, setResultsLoading] = useState(false)
+  const resultsRequest = useRef(0)
   const [selectedCreative, setSelectedCreative] = useState(null)
   const [mediaFilter, setMediaFilter] = useState('all')
   const [favoritesOnly, setFavoritesOnly] = useState(false)
@@ -59,16 +62,29 @@ export default function AdLibraryPage() {
   }, [canManage, features?.ad_library, relatedClientId, tagFilter])
 
   const loadResults = useCallback(async (run, page = 1) => {
+    const request = ++resultsRequest.current
+    setResultsError('')
+    setResults({ data: [], current_page: 1, last_page: 1, total: 0, raw_total: 0, duplicate_count: 0 })
     if (!run || !terminalStatuses.has(run.status) || run.result_count === 0) {
-      setResults({ data: [], current_page: 1, last_page: 1, total: 0, raw_total: 0, duplicate_count: 0 })
+      setResultsLoading(false)
       return
     }
-    const response = await api.getAdLibraryResults(run.id, { page, per_page: 24, media_type: mediaFilter, favorites: favoritesOnly ? 1 : undefined, sort: creativeSort, min_age_days: minimumAge || undefined })
-    setResults(response.data)
+    setResultsLoading(true)
+    try {
+      const response = await api.getAdLibraryResults(run.id, { page, per_page: 24, media_type: mediaFilter, favorites: favoritesOnly ? 1 : undefined, sort: creativeSort, min_age_days: minimumAge || undefined })
+      if (request === resultsRequest.current) setResults(response.data)
+    } catch {
+      if (request === resultsRequest.current) setResultsError('Unable to load saved ads. Please retry.')
+    } finally {
+      if (request === resultsRequest.current) setResultsLoading(false)
+    }
   }, [creativeSort, favoritesOnly, mediaFilter, minimumAge])
 
   useEffect(() => { loadWorkspace() }, [loadWorkspace])
-  useEffect(() => { loadResults(selectedRun).catch(() => setError('Unable to load saved ads.')) }, [selectedRun, loadResults])
+  useEffect(() => {
+    loadResults(selectedRun)
+    return () => { resultsRequest.current += 1 }
+  }, [selectedRun, loadResults])
 
   const hasActiveRuns = useMemo(() => runs.some(run => !terminalStatuses.has(run.status)), [runs])
   useEffect(() => {
@@ -76,8 +92,10 @@ export default function AdLibraryPage() {
     const timer = window.setInterval(async () => {
       await loadWorkspace()
       if (selectedRun && !terminalStatuses.has(selectedRun.status)) {
-        const response = await api.getAdLibraryRun(selectedRun.id)
-        setSelectedRun(response.data)
+        try {
+          const response = await api.getAdLibraryRun(selectedRun.id)
+          setSelectedRun(current => current?.id === selectedRun.id && !terminalStatuses.has(current.status) ? response.data : current)
+        } catch { /* Keep the current run visible; the next poll can recover. */ }
       }
     }, 3000)
     return () => window.clearInterval(timer)
@@ -204,12 +222,19 @@ export default function AdLibraryPage() {
                   {runJsonCopyState === 'copied' ? 'Copied' : 'Copy run JSON'}
                 </button>}
                 {features?.ad_library_audits && canRunContentAudits && ['complete', 'partial'].includes(selectedRun.status) && selectedRun.result_count > 0 && <Link to={`/ad-library/audits?run=${selectedRun.id}`} style={{ ...jsonButton, textDecoration: 'none' }}>Create content audit</Link>}
-                <IconButton title="Refresh" onClick={async () => { const response = await api.getAdLibraryRun(selectedRun.id); setSelectedRun(response.data); await loadResults(response.data) }}><RefreshCw size={14} /></IconButton>
+                <IconButton title="Refresh" onClick={async () => {
+                  try {
+                    const response = await api.getAdLibraryRun(selectedRun.id)
+                    setSelectedRun(current => current?.id === selectedRun.id ? response.data : current)
+                  } catch { setError('Unable to refresh this run. Please retry.') }
+                }}><RefreshCw size={14} /></IconButton>
                 {canManage && terminalStatuses.has(selectedRun.status) && <IconButton title="Delete run" onClick={() => setPendingDelete({ type: 'run', id: selectedRun.id, title: `Run #${selectedRun.id}` })}><Trash2 size={14} /></IconButton>}
               </div>
             </div>
-            {!terminalStatuses.has(selectedRun.status) && <div style={waiting}><LoaderCircle className="spin" size={18} /> The isolated scraper is working. This page refreshes automatically.</div>}
+            {!terminalStatuses.has(selectedRun.status) && <div style={waiting}><LoaderCircle className="spin" size={18} /> {selectedRun.status === 'pending' ? 'Waiting for the scraper.' : selectedRun.provider_metadata?.retrying ? 'Waiting to retry the scraper.' : 'Collecting ads.'} This page refreshes automatically.</div>}
             {selectedRun.error_message && <div style={errorBox}>{selectedRun.error_message}</div>}
+            {resultsError && <div style={errorBox}>{resultsError} <button style={secondaryButton} onClick={() => loadResults(selectedRun)}>Retry</button></div>}
+            {resultsLoading && <div style={waiting}><LoaderCircle className="spin" size={18} /> Loading saved ads.</div>}
             {terminalStatuses.has(selectedRun.status) && selectedRun.result_count > 0 && <div className="ad-library-filter-bar">
               <div className="ad-library-filter-tabs" role="group" aria-label="Creative type">
                 {['all', 'static', 'video'].map(type => <button key={type} type="button" className={mediaFilter === type ? 'active' : ''} onClick={() => setMediaFilter(type)}>{type === 'all' ? 'All creatives' : type === 'static' ? 'Static' : 'Video'}</button>)}
@@ -219,7 +244,7 @@ export default function AdLibraryPage() {
               <label className="ad-library-filter-select"><span>Sort</span><select aria-label="Sort creatives" value={creativeSort} onChange={event => setCreativeSort(event.target.value)}><option value="relevance">Relevance</option><option value="oldest">Oldest first</option></select></label>
               <span>{results.total} creative{results.total === 1 ? '' : 's'}{results.duplicate_count > 0 ? ` · ${results.duplicate_count} repeat${results.duplicate_count === 1 ? '' : 's'} grouped` : ''}</span>
             </div>}
-            {terminalStatuses.has(selectedRun.status) && results.data.length === 0 && <Empty text={selectedRun.status === 'empty' ? 'Meta returned no matching ads.' : favoritesOnly || minimumAge ? 'No creatives match the current filters.' : mediaFilter === 'all' ? 'This run has no saved ads.' : `No ${mediaFilter} creatives in this run.`} />}
+            {terminalStatuses.has(selectedRun.status) && !resultsLoading && !resultsError && results.data.length === 0 && <Empty text={selectedRun.status === 'empty' ? 'Meta returned no matching ads.' : favoritesOnly || minimumAge ? 'No creatives match the current filters.' : mediaFilter === 'all' ? 'This run has no saved ads.' : `No ${mediaFilter} creatives in this run.`} />}
             <div className="ad-library-card-grid" style={cardGrid}>{results.data.map(ad => <AdCard key={ad.creative_key || ad.id} ad={ad} onFavorite={() => toggleFavorite(ad)} onViewDetails={() => setSelectedCreative(ad)} />)}</div>
             {results.last_page > 1 && <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 18 }}><button style={secondaryButton} disabled={results.current_page <= 1} onClick={() => loadResults(selectedRun, results.current_page - 1)}>Previous</button><span style={{ ...small, padding: '9px' }}>{results.current_page} / {results.last_page}</span><button style={secondaryButton} disabled={results.current_page >= results.last_page} onClick={() => loadResults(selectedRun, results.current_page + 1)}>Next</button></div>}
           </>}

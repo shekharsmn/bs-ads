@@ -328,6 +328,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertIn('--queue=notifications,default', definitions['worker-core']['command'])
         self.assertIn('--queue=collection', definitions['worker-collection']['command'])
         self.assertIn('--queue=reports', definitions['worker-reports']['command'])
+        self.assertEqual('970s', definitions['worker-library']['stop_grace_period'])
         self.assert_isolated()
 
     def test_restart_uses_existing_split_workers_without_compaction(self):
