@@ -226,6 +226,7 @@ services = {}
 if mode == 'deploy':
     for service in ['php', 'worker-core', 'worker-audits', 'worker-library', 'worker-analysis', 'scheduler']:
         services[service] = {'image': 'bs-ads-php:' + tag}
+    services['worker-library']['stop_grace_period'] = '970s'
     services['web'] = {'image': 'bs-ads-web:' + tag}
     with open(base_path) as f: base = json.load(f)
     worker = dict(base['services']['worker-core'])

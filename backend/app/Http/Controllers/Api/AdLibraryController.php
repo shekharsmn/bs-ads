@@ -74,7 +74,7 @@ class AdLibraryController extends Controller
         $this->enabled();
         $this->manage($request);
         $this->authorizeSearchAccess($request, $search, true);
-        $run = $search->runs()->create(['requested_by' => $request->user()->id, 'provider' => 'scraper', 'status' => 'pending']);
+        $run = $search->runs()->create(['requested_by' => $request->user()->id, 'provider' => 'scraper', 'status' => 'pending', 'provider_metadata' => ['request' => $search->only(AdLibraryRun::REQUEST_FIELDS)]]);
         RunAdLibraryScrapeJob::dispatch($run->id);
 
         return response()->json($this->runPayload($run), 202);
@@ -128,8 +128,9 @@ class AdLibraryController extends Controller
                 ->orWhere('body', 'like', "%{$term}%")
                 ->orWhere('title', 'like', "%{$term}%")
                 ->orWhere('link_title', 'like', "%{$term}%")))
-            ->orderByRaw('rank IS NULL')
+            ->orderByRaw($run->getConnection()->getQueryGrammar()->wrap('rank').' IS NULL')
             ->orderBy('rank')
+            ->orderBy('id')
             ->get();
 
         $mediaType = $data['media_type'] ?? 'all';
@@ -259,8 +260,9 @@ class AdLibraryController extends Controller
         $this->authorizeSearchAccess($request, $run->search);
 
         $ads = $run->results()
-            ->orderByRaw('rank IS NULL')
+            ->orderByRaw($run->getConnection()->getQueryGrammar()->wrap('rank').' IS NULL')
             ->orderBy('rank')
+            ->orderBy('id')
             ->get(['raw_payload'])
             ->pluck('raw_payload')
             ->values();

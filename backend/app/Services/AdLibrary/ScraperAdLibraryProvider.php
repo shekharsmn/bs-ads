@@ -15,19 +15,17 @@ class ScraperAdLibraryProvider implements AdLibraryProvider
             throw new RuntimeException('The Ad Library scraper service is not configured.');
         }
 
-        $search = $run->search;
-        $payload = [
-            'request_id' => (string) $run->id,
-            'search_mode' => $search->search_mode,
-            'query' => $search->query,
-            'advertiser_page_id' => $search->advertiser_page_id,
-            'region' => $search->region,
-            'active_status' => $search->active_status,
-            'ad_type' => $search->ad_type,
-            'exact_phrase' => $search->exact_phrase,
-            'details' => $search->details,
-            'max_results' => $search->max_results,
-        ];
+        $metadata = $run->provider_metadata ?? [];
+        $hadDeadline = isset($metadata['deadline_at']);
+        $metadata['request'] ??= $run->search->only(AdLibraryRun::REQUEST_FIELDS);
+        $metadata['deadline_at'] ??= now()->timestamp + 720;
+        $run->update(['provider_metadata' => $metadata]);
+        if ($metadata['deadline_at'] <= now()->timestamp) {
+            return ['status' => 'failed', 'stop_reason' => 'timeout', 'ads' => [], 'error' => 'The total 12-minute scrape budget expired.'];
+        }
+        // An uncertain earlier response may already have used recovery. A
+        // transport retry must not grant another recovery allowance.
+        $payload = array_merge($metadata['request'], ['request_id' => (string) $run->id, 'deadline_at' => $metadata['deadline_at'], 'recovery_allowed' => ! $hadDeadline]);
 
         try {
             $response = Http::baseUrl(rtrim(config('services.ad_library.url'), '/'))
@@ -40,6 +38,11 @@ class ScraperAdLibraryProvider implements AdLibraryProvider
             throw new TransientAdLibraryException('The Ad Library scraper could not be reached.', previous: $e);
         }
 
+        if ($response->status() === 429 && ! $hadDeadline) {
+            // Busy means no browser was admitted; allow a full budget next time.
+            unset($metadata['deadline_at']);
+            $run->update(['provider_metadata' => $metadata]);
+        }
         if ($response->status() === 429 || $response->serverError()) {
             throw new TransientAdLibraryException('The Ad Library scraper is temporarily unavailable.');
         }
