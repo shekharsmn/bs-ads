@@ -61,6 +61,51 @@ NAV_TIMEOUT_MS = 45_000
 READINESS_WAIT_MS = 1_500
 MIN_CARD_MATCHES = ap.MIN_CARD_MATCHES
 GRAPHQL_PATH = "/api/graphql"
+PAGINATION_WAIT_S = 15
+PAGINATION_POLL_S = 0.25
+PAGINATION_ACTION_JS = """({advance, endReported}) => {
+  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+  let last, previous;
+  const labels = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const libraryId = /^Library ID:\\s*\\d+$/;
+  while (labels.nextNode()) {
+    const text = labels.currentNode;
+    if (!text.nodeValue.trim().startsWith('Library ID:')) continue;
+    const label = text.parentElement;
+    if (libraryId.test(text.nodeValue.trim()) ||
+        [label, label.parentElement].some(el => libraryId.test(el?.textContent.trim()))) {
+      previous = last;
+      last = label;
+    }
+  }
+  let card = last;
+  if (last && previous) {
+    while (card.parentElement && !card.parentElement.contains(previous)) card = card.parentElement;
+  } else if (last) {
+    card = last.closest('article, [role="article"], [data-ad-card]') || last;
+  }
+  const atResultsEnd = el => card && !card.contains(el) &&
+    Boolean(card.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+    !el.closest('article, [role="article"]');
+  const loading = Array.from(document.querySelectorAll('[role="progressbar"], [aria-busy="true"], [aria-label="Loading" i]'))
+    .some(el => visible(el) && atResultsEnd(el));
+  if (loading) return 'loading';
+  const controls = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+    .filter(el => visible(el) && atResultsEnd(el) &&
+      (previous || card !== last || el.closest('footer')) &&
+      /^See more$/i.test((el.getAttribute('aria-label') || el.textContent).trim()));
+  const more = controls.length === 1 ? controls[0] : null;
+  if (controls.length > 1 || more?.closest(':disabled, [aria-disabled="true"]')) return 'unavailable';
+  if (more) {
+    if (!advance) return 'available';
+    more.click();
+    return 'click';
+  }
+  if (endReported) return 'end';
+  if (!advance) return 'idle';
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  return 'scroll';
+}"""
 # A POST from the page itself, with its own cookies and origin — the same
 # request the page makes when an ad's details are opened (--details).
 POST_FORM_JS = """async (data) => {
@@ -190,29 +235,86 @@ class _PlaywrightSession:
         self._bodies: list = []
         self._requests: list = []
         self._pending: set = set()
+        self._active_requests: set = set()
+        self._pagination: dict = {}
+        page.on("request", self._on_request)
+        page.on("requestfailed", self._on_request_failed)
         page.on("response", self._on_response)
 
+    def _on_request(self, request) -> None:
+        if GRAPHQL_PATH not in request.url:
+            return
+        self._active_requests.add(request)
+        if f"fb_api_req_friendly_name={ap.PAGINATION_QUERY}" in (request.post_data or ""):
+            self._pagination[request] = None
+
+    def _on_request_failed(self, request) -> None:
+        self._active_requests.discard(request)
+        if request in self._pagination and self._pagination[request] is None:
+            self._pagination[request] = ("request_failed", None)
+
     def _on_response(self, response) -> None:
-        if GRAPHQL_PATH not in response.url:
+        if response.request not in self._active_requests:
             return
         task = asyncio.ensure_future(self._read(response))
         self._pending.add(task)
         task.add_done_callback(self._pending.discard)
 
     async def _read(self, response) -> None:
+        request = response.request
+        reason, body = None, None
         try:
             body = await response.text()
-        except Exception as exc:  # noqa: BLE001 — a body gone with a navigation is not an error
-            log.debug("Could not read a GraphQL response body: %s", exc)
+        except Exception:  # a failed or retired request can lose its body
+            reason = "unreadable_response"
+        if request not in self._active_requests:
+            return
+        self._active_requests.discard(request)
+        if request in self._pagination:
+            if response.status >= 400:
+                reason = f"http_{response.status}"
+            batches = []
+            if not reason:
+                try:
+                    payloads = ap.graphql_payloads(body)
+                    batches = ap.batches_from(payloads)
+                    if not batches and any(isinstance(payload, dict) and payload.get("errors") for payload in payloads):
+                        reason = "graphql_error"
+                except (AttributeError, TypeError, ValueError):
+                    reason = "unparseable_response"
+            self._pagination[request] = (reason or ("response" if batches else "unparseable_response"), batches)
             return
         if ap.is_results_response(body):
             self._bodies.append(body)
-        post = response.request.post_data
-        if ap.is_details_request(post):
+        post = request.post_data
+        if body is not None and ap.is_details_request(post):
             self._requests.append((post, body))
 
+    def _cancel_requests(self) -> tuple:
+        self._active_requests.clear()
+        self._pagination.clear()
+        self._bodies.clear()
+        self._requests.clear()
+        tasks = tuple(self._pending)
+        for task in tasks:
+            task.cancel()
+        return tasks
+
+    async def _retire_requests(self) -> None:
+        tasks = self._cancel_requests()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def goto(self, url: str) -> Optional[int]:
-        response = await self.page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+        await self._retire_requests()
+        def discard_previous_document(frame):
+            if frame == self.page.main_frame:
+                self._cancel_requests()
+        self.page.on("framenavigated", discard_previous_document)
+        try:
+            response = await self.page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+        finally:
+            self.page.remove_listener("framenavigated", discard_previous_document)
         await self.page.wait_for_timeout(READINESS_WAIT_MS)
         return response.status if response is not None else None
 
@@ -259,7 +361,57 @@ class _PlaywrightSession:
         bodies, self._bodies = self._bodies, []
         return bodies
 
+    async def paginate(self, *, end_reported: bool) -> tuple:
+        """One advance, with a short idle wait or a longer wait for an active load."""
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        action = "wait"
+        batches = []
+        reason = "no_request"
+        if not self._pagination and not self._bodies:
+            action = await self.page.evaluate(PAGINATION_ACTION_JS, {"advance": True, "endReported": end_reported})
+        while True:
+            while self._pagination:
+                request = next(iter(self._pagination))
+                result = self._pagination[request]
+                if result is None:
+                    break
+                del self._pagination[request]
+                reason, response_batches = result
+                if response_batches:
+                    batches.extend(response_batches)
+            if not self._pagination and self._bodies:
+                for body in self._bodies:
+                    batches.extend(ap.response_batches(body))
+                self._bodies.clear()
+                reason = "response" if batches else "unparseable_response"
+            state = "loading"
+            if not self._pagination:
+                state = await self.page.evaluate(PAGINATION_ACTION_JS, {"advance": False, "endReported": end_reported})
+                if self._bodies:
+                    continue
+            busy = bool(self._pagination) or state == "loading"
+            elapsed = clock() - started
+            if not busy and (batches or reason != "no_request" or state == "end"):
+                return batches, action, reason, state == "end" and reason == "no_request", elapsed
+            if elapsed >= (PAGINATION_WAIT_S if busy else page_flow.SCROLL_WAIT_S):
+                if self._pagination:
+                    reason = "request_timeout"
+                    # A stalled earlier request must not discard later batches already received.
+                    for request, result in tuple(self._pagination.items()):
+                        if result is not None:
+                            del self._pagination[request]
+                            if result[1]:
+                                batches.extend(result[1])
+                elif busy:
+                    reason = "loading_timeout"
+                return batches, action, reason, False, elapsed
+            await self.wait(PAGINATION_POLL_S)
+
     async def close(self) -> None:
+        for event, handler in (("request", self._on_request), ("requestfailed", self._on_request_failed), ("response", self._on_response)):
+            self.page.remove_listener(event, handler)
+        await self._retire_requests()
         await _close(self.page, self.context, reuse_default=self.reuse_default)
 
 

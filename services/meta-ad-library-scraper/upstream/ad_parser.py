@@ -626,6 +626,7 @@ class Collector:
     def add(self, batches: List[Batch], *, page: int, scraped_at: Optional[str] = None) -> int:
         """Add one page's batches; returns how many NEW rows they gave."""
         added = 0
+        previous_total = self.total
         scraped_at = scraped_at or now_iso()
         for batch in batches:
             self.batches += 1
@@ -635,7 +636,7 @@ class Collector:
                 self.has_next_page = batch.has_next_page
             for ad in batch.ads:
                 if self.full:
-                    if self.on_progress:
+                    if self.on_progress and (added or self.total != previous_total):
                         self.on_progress()
                     return added
                 ad_id = ad.get("ad_archive_id")
@@ -655,6 +656,6 @@ class Collector:
                                        "political": "POLITICAL" in (ad.get("categories") or []),
                                        "aaa_eligible": ad.get("is_aaa_eligible") if isinstance(ad.get("is_aaa_eligible"), bool) else None}
                 added += 1
-        if self.on_progress:
+        if self.on_progress and (added or self.total != previous_total):
             self.on_progress()
         return added

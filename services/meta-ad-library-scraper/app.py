@@ -162,7 +162,10 @@ async def run_scraper(request: ScrapeRequest) -> dict:
             if recovery_attempts:
                 error += " after one recovery attempt"
             error += "."
-            _log.warning("Scrape outcome request_id=%s reason=%s recovery_attempts=%s ads=%s duration_ms=%s diagnostic=%s", request.request_id, reason, recovery_attempts, len(ads), int((time.time() - started) * 1000), sanitize_log(stderr.decode("utf-8", errors="replace")[-4000:]))
+            diagnostic = stderr.decode("utf-8", errors="replace")
+            pagination = [line for line in diagnostic.splitlines() if "[WARNING] Pagination advance=" in line]
+            recent = "\n".join(pagination[-3:]) if pagination else diagnostic[-4000:]
+            _log.warning("Scrape outcome request_id=%s reason=%s recovery_attempts=%s ads=%s duration_ms=%s diagnostic=%s", request.request_id, reason, recovery_attempts, len(ads), int((time.time() - started) * 1000), sanitize_log(recent))
 
         safe_metadata = {key: value for key, value in metadata.items() if key not in {"url", "urls", "searches", "output_sha256"}}
         safe_metadata.update({"recovery_attempts": recovery_attempts, "details_status": details_status, "duration_ms": int((time.time() - started) * 1000)})

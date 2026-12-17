@@ -306,6 +306,10 @@ async def _scroll(engine: Engine, session: PageSession, collector: ap.Collector,
         _log.info("The result list was drawn %.0fs after its data arrived." if height > first_height or
                   height > RENDERED_MIN_HEIGHT_PX else "The result list was still not drawn after %.0fs — scrolling anyway.",
                   waited)
+    paginate = getattr(session, "paginate", None)
+    if paginate is not None:
+        await _paginate(paginate, collector, outcome)
+        return
     page = 0
     initial_scrolls = outcome.scrolls
     while not collector.full and collector.has_next_page is not False and outcome.scrolls - initial_scrolls < max_scrolls:
@@ -338,6 +342,39 @@ async def _scroll(engine: Engine, session: PageSession, collector: ap.Collector,
         _log.warning("%s: the library stopped sending results after %d ads with more announced "
                      "(%d scrolls, %d in a row brought nothing) — partial, not the end of the results.",
                      outcome.url, len(collector.rows), outcome.scrolls, stalled)
+
+
+async def _paginate(paginate, collector: ap.Collector, outcome: SearchOutcome) -> None:
+    stalled = 0
+    batch_number = collector.batches
+    while not collector.full and not _meter.exceeded():
+        batches, action, reason, exhausted, elapsed = await paginate(end_reported=collector.has_next_page is False)
+        if action in ("scroll", "click"):
+            outcome.scrolls += 1
+        added = 0
+        if batches:
+            batch_number += 1
+            added = collector.add(batches, page=batch_number)
+        if collector.full:
+            break
+        if exhausted:
+            outcome.stop, outcome.failure = "end", None
+            return
+        timed_out = reason in ("request_timeout", "loading_timeout")
+        if added and not timed_out:
+            stalled = 0
+            continue
+        stalled += 1
+        _log.warning("Pagination advance=%s result=%s elapsed=%.1fs unique_ads=%d",
+                     action, "no_new_ads" if reason == "response" else reason, elapsed, len(collector.rows))
+        if timed_out or stalled >= STALL_ROUNDS:
+            break
+    if collector.full:
+        outcome.stop, outcome.failure = "limit", None
+    elif _meter.exceeded():
+        outcome.stop = outcome.failure = _meter.STOP_REASON
+    else:
+        outcome.stop = outcome.failure = "stalled"
 
 
 def _apply_details(row: Product, fields: dict) -> None:
