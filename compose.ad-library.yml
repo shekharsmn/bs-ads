@@ -9,8 +9,3 @@ services:
     ports:
       - "127.0.0.1:8090:8090"
     restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          cpus: "1.5"
-          memory: 2G

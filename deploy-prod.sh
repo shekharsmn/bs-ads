@@ -7,7 +7,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STATE="$ROOT/.deployment"
 COMPOSE="$STATE/compose.yaml"
 PROJECT=bs-ads
-BUILDER=bs-ads-prod-builder
+BUILDER=bs-ads-prod-builder-unlimited
 MODE="${1:-deploy}"
 APP=(php worker-core worker-audits worker-library worker-analysis scheduler web scraper)
 WORKERS=(worker-core worker-audits worker-library worker-analysis scheduler)
@@ -62,7 +62,7 @@ cleanup() {
 
 build_image() {
     local name=$1 dockerfile=$2 context=$3
-    step "Building $name (one CPU, 768 MiB; cached layers retained)"
+    step "Building $name (cached layers retained)"
     if docker buildx build --builder "$BUILDER" --load --file "$dockerfile" \
         --tag "bs-ads-$name:$RUN_ID" "$context" >"$RELEASE/build-$name.log" 2>&1; then
         return 0
@@ -201,8 +201,7 @@ main() {
         fi
         docker buildx version >/dev/null
         if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
-            docker buildx create --name "$BUILDER" --driver docker-container \
-                --driver-opt memory=768m --driver-opt cpu-quota=100000 --driver-opt cpu-period=100000
+            docker buildx create --name "$BUILDER" --driver docker-container
         fi
         BUILDER_USED=1
         build_image php "$ROOT/deployment/Dockerfile.php" "$ROOT"
@@ -215,7 +214,7 @@ main() {
     fi
 
     step 'Preparing isolated BS Ads configuration'
-    # This override retains the existing ports, limits, networks, and storage.
+    # This override retains the existing ports, networks, and storage.
     if [[ "$MODE" == deploy ]]; then
         dc config --no-env-resolution --format json >"$RELEASE/base.json"
     fi
@@ -230,7 +229,7 @@ if mode == 'deploy':
     services['web'] = {'image': 'bs-ads-web:' + tag}
     with open(base_path) as f: base = json.load(f)
     worker = dict(base['services']['worker-core'])
-    worker.update({'image': 'bs-ads-php:' + tag, 'command': ['php','artisan','queue:work','--queue=shopify-sync','--timeout=90','--tries=5','--sleep=3','--max-time=3600'], 'stop_grace_period': '110s', 'mem_limit': '192m'})
+    worker.update({'image': 'bs-ads-php:' + tag, 'command': ['php','artisan','queue:work','--queue=shopify-sync','--timeout=90','--tries=5','--sleep=3','--max-time=3600'], 'stop_grace_period': '110s'})
     worker.pop('container_name', None)
     services['worker-shopify'] = worker
     for name, queues, timeout, grace in (
@@ -245,7 +244,6 @@ if mode == 'deploy':
             'command': ['php','artisan','queue:work','--queue='+queues,'--timeout='+str(timeout),'--sleep=3','--tries=3','--memory=160','--max-time=3600'],
             'stop_grace_period': str(grace) + 's',
         })
-        if name != 'worker-core': definition['mem_limit'] = '256m'
         services[name] = definition
     for name in ('worker-core', 'worker-collection', 'worker-reports', 'worker-shopify', 'worker-audits', 'worker-library', 'worker-analysis'):
         services[name]['environment'] = {**(services[name].get('environment') or {}), 'BS_ADS_QUEUE_WORKER': name}
@@ -253,8 +251,35 @@ if mode == 'deploy':
 with open(path, 'w') as f:
     json.dump({'services': services, 'volumes': {'bootstrap-cache': {'name': 'bs-ads_bootstrap-cache-' + tag}}}, f)
 PY
-    docker compose -p "$PROJECT" -f "$COMPOSE" -f "$RELEASE/override.json" \
-        config --no-env-resolution >"$RELEASE/compose.yaml"
+    if [[ "$MODE" == deploy ]]; then
+        docker compose -p "$PROJECT" -f "$COMPOSE" -f "$RELEASE/override.json" \
+            config --no-env-resolution --format json >"$RELEASE/merged.json"
+        # Remove limits carried forward from the previous production Compose file.
+        python3 - "$RELEASE/merged.json" "$RELEASE/compose.yaml" "${APP[@]}" <<'PY'
+import json
+import sys
+
+source, destination, *names = sys.argv[1:]
+with open(source) as f:
+    compose = json.load(f)
+
+for name in names:
+    service = compose['services'][name]
+    for key in ('cpus', 'cpu_count', 'cpu_percent', 'cpu_period', 'cpu_quota',
+                'cpu_rt_period', 'cpu_rt_runtime', 'cpuset', 'mem_limit', 'memswap_limit'):
+        service.pop(key, None)
+    limits = (service.get('deploy') or {}).get('resources', {}).get('limits') or {}
+    for key in ('cpus', 'memory'):
+        limits.pop(key, None)
+
+with open(destination, 'w') as f:
+    json.dump(compose, f)
+PY
+        rm "$RELEASE/merged.json"
+    else
+        docker compose -p "$PROJECT" -f "$COMPOSE" -f "$RELEASE/override.json" \
+            config --no-env-resolution >"$RELEASE/compose.yaml"
+    fi
     if (( DB_PROXY )); then
         next config --no-env-resolution --format json >"$RELEASE/proxy-compose.json"
         python3 "$ROOT/deployment/db_proxy.py" compose "$RELEASE/proxy-compose.json" "$RELEASE/compose.yaml"
