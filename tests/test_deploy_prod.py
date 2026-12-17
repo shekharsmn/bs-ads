@@ -80,7 +80,18 @@ elif name == 'docker':
             if os.environ.get('SPLIT_COMPOSE'):
                 print('worker-collection\nworker-reports')
         elif 'config' in args and '--format' in args:
-            print(json.dumps({'services': {'worker-core': {'image': 'previous', 'user': '33:33', 'cgroup_parent': 'bs-ads.slice'}}}))
+            worker = {'image': 'previous', 'user': '33:33', 'cgroup_parent': 'bs-ads.slice'}
+            config = {'services': {'worker-core': worker}}
+            if any(arg.endswith('/override.json') for arg in args):
+                override = json.loads(Path(next(arg for arg in args if arg.endswith('/override.json'))).read_text())
+                for service in set(override['services']) | {'scraper'}:
+                    config['services'][service] = {
+                        **worker, **override['services'].get(service, {}),
+                        'cpus': 0.75, 'mem_limit': '768m',
+                        'deploy': {'resources': {'limits': {'cpus': '0.75', 'memory': '768m', 'pids': 128}}},
+                    }
+                config['volumes'] = override['volumes']
+            print(json.dumps(config))
         elif 'config' in args and '--no-env-resolution' in args:
             print('services: {} # generated fixture')
         elif 'ps' in args and '-aq' in args:
@@ -335,6 +346,18 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.run_script('restart', SPLIT_COMPOSE='1'), 0, self.output)
         self.assertTrue(self.matching('docker', 'up', 'worker-collection', 'worker-reports'))
         self.assertFalse(self.matching('artisan', 'operations:compact-queues'))
+
+    def test_deploy_removes_existing_cpu_and_memory_caps(self):
+        self.assertEqual(self.run_script(SPLIT_COMPOSE='1'), 0, self.output)
+        compose = json.loads((self.state / 'compose.yaml').read_text())
+        self.assertEqual(len(compose['services']), 11)
+        for name, service in compose['services'].items():
+            self.assertNotIn('cpus', service, name)
+            self.assertNotIn('mem_limit', service, name)
+            self.assertEqual(service['deploy']['resources']['limits'], {'pids': 128}, name)
+            self.assertEqual(service['cgroup_parent'], 'bs-ads.slice', name)
+        self.assertTrue(self.matching('docker', 'buildx', 'create', 'bs-ads-prod-builder-unlimited'))
+        self.assertFalse(self.matching('docker', 'buildx', 'create', '--driver-opt'))
 
     def test_changed_scraper_gets_its_own_image(self):
         self.assertEqual(self.run_script(SCRAPER_CHANGED='1'), 0, self.output)
