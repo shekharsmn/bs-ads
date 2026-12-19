@@ -88,6 +88,12 @@ class GoogleFetchService
         ];
     }
 
+    /** Execute a bounded, server-defined diagnostic query. Callers must never pass user-supplied GAQL. */
+    public function fetchAuditRows(string $query, int $maxRows): array
+    {
+        return $this->searchStream($query, $maxRows, 20000);
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -575,7 +581,7 @@ class GoogleFetchService
      * @param  ?int  $maxRows  Hard stop after N rows (safety net if GAQL has no LIMIT)
      * @return array<int, array<string, mixed>>
      */
-    private function searchStream(string $query, ?int $maxRows = null): array
+    private function searchStream(string $query, ?int $maxRows = null, ?int $timeoutMillis = null): array
     {
         $svc = $this->client->getGoogleAdsServiceClient();
         $request = SearchGoogleAdsStreamRequest::build($this->customerId, $query);
@@ -584,7 +590,8 @@ class GoogleFetchService
         $resource = $resourceMatch[1] ?? 'unknown resource';
 
         try {
-            foreach ($svc->searchStream($request)->readAll() as $chunk) {
+            $stream = $timeoutMillis === null ? $svc->searchStream($request) : $svc->searchStream($request, ['timeoutMillis' => $timeoutMillis]);
+            foreach ($stream->readAll() as $chunk) {
                 $queue = [$chunk];
                 while ($queue !== []) {
                     $node = array_shift($queue);

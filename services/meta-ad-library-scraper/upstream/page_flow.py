@@ -108,6 +108,7 @@ class SearchOutcome:
     total_results: Optional[int] = None
     has_next_page: Optional[bool] = None
     scrolls: int = 0
+    pagination_statuses: List[int] = field(default_factory=list)
     rejected: int = 0
     stop: Optional[str] = None      # limit | end | stalled | no_scroll | empty
     details: Optional[str] = None   # with --details: done | rate_limited | no_request | unsupported | error
@@ -286,6 +287,7 @@ async def _scroll(engine: Engine, session: PageSession, collector: ap.Collector,
                   height > RENDERED_MIN_HEIGHT_PX else "The result list was still not drawn after %.0fs — scrolling anyway.",
                   waited)
     page = 0
+    observed_statuses = 0
     while not collector.full and collector.has_next_page is not False and outcome.scrolls < max_scrolls:
         if _meter.exceeded():
             break  # --proxy-budget-mb: no further scroll batch through the proxy
@@ -296,6 +298,17 @@ async def _scroll(engine: Engine, session: PageSession, collector: ap.Collector,
         for body in await session.take_responses():
             page += 1
             added += collector.add(ap.response_batches(body), page=page)
+        statuses = getattr(session, "pagination_statuses", ())
+        new_statuses = statuses[observed_statuses:]
+        observed_statuses = len(statuses)
+        outcome.pagination_statuses = sorted(set(statuses))
+        if collector.has_next_page is not False and not collector.full and added == 0:
+            if 429 in new_statuses:
+                outcome.stop = outcome.failure = "pagination_rate_limited"
+                return
+            if any(status in new_statuses for status in (401, 403)):
+                outcome.stop = outcome.failure = "pagination_denied"
+                return
         new_height = await session.page_height()
         if added == 0 and new_height <= height:
             stalled += 1
@@ -578,6 +591,7 @@ def finish_searches(args, outcomes: List[SearchOutcome], *, engine_name: str, ur
             failures.append({"url": o.url, "reason": o.failure or "blocked"})
     searches = [{"url": o.url, "state": o.state, "rows": len(o.rows), "total_results": o.total_results,
                  "has_next_page": o.has_next_page, "scrolls": o.scrolls, "stop": o.stop or o.failure,
+                 "pagination_statuses": o.pagination_statuses,
                  "details": o.details, "details_read": o.details_read}
                 for o in outcomes]
     totals = [o.total_results for o in outcomes if o.total_results is not None]
@@ -591,7 +605,8 @@ def finish_searches(args, outcomes: List[SearchOutcome], *, engine_name: str, ur
                   media_blocked=media_blocked)
 
 
-_INCOMPLETE_REASONS = ("stalled", "not_painted", "parse_error", "proxy_pool_exhausted", _meter.STOP_REASON)
+_INCOMPLETE_REASONS = ("stalled", "not_painted", "parse_error", "proxy_pool_exhausted",
+                       "pagination_rate_limited", "pagination_denied", _meter.STOP_REASON)
 
 
 def finish(args, *, products: List[Product], blocked: bool, remote_api_error: bool, engine_name: str,

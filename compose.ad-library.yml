@@ -4,7 +4,7 @@ services:
       context: ./services/meta-ad-library-scraper
     environment:
       SCRAPER_SERVICE_TOKEN: ${AD_LIBRARY_SCRAPER_TOKEN:?Set AD_LIBRARY_SCRAPER_TOKEN}
-      FACEBOOK_PROXY: ${FACEBOOK_PROXY:-}
+      FACEBOOK_PROXY: ${AD_LIBRARY_SCRAPER_PROXY:-${FACEBOOK_PROXY:-}}
       TWOCAPTCHA_KEY: ${TWOCAPTCHA_KEY:-}
     ports:
       - "127.0.0.1:8090:8090"

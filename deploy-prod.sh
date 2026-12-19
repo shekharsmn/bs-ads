@@ -300,6 +300,14 @@ if (config('queue.default') !== 'database' || (int) config('queue.connections.da
 }
 $token = config('services.ad_library.token');
 if ($token) echo 'SCRAPER_SERVICE_TOKEN='.$token.PHP_EOL;
+$scraperProxy = config('services.ad_library.proxy');
+if ($scraperProxy) {
+    if (preg_match("/[\r\n']/", $scraperProxy)) {
+        fwrite(STDERR, "Refusing to deploy: invalid Ad Library proxy URL.\n");
+        exit(1);
+    }
+    echo "FACEBOOK_PROXY='".$scraperProxy."'".PHP_EOL;
+}
 PHP
     # Install even an empty file so removing the token cannot leave a stale
     # credential active. Do not retain the newly generated secret in releases.

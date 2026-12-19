@@ -43,6 +43,7 @@ return [
         'enabled' => env('AD_LIBRARY_ENABLED', false),
         'url' => env('AD_LIBRARY_SCRAPER_URL', 'http://127.0.0.1:8090'),
         'token' => env('AD_LIBRARY_SCRAPER_TOKEN'),
+        'proxy' => env('AD_LIBRARY_SCRAPER_PROXY'),
         'connect_timeout' => (int) env('AD_LIBRARY_CONNECT_TIMEOUT', 5),
         'read_timeout' => (int) env('AD_LIBRARY_READ_TIMEOUT', 780),
         'max_response_bytes' => (int) env('AD_LIBRARY_MAX_RESPONSE_BYTES', 26214400),

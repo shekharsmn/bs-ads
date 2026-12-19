@@ -190,6 +190,7 @@ class _PlaywrightSession:
         self._bodies: list = []
         self._requests: list = []
         self._pending: set = set()
+        self.pagination_statuses: list[int] = []
         page.on("response", self._on_response)
 
     def _on_response(self, response) -> None:
@@ -200,6 +201,9 @@ class _PlaywrightSession:
         task.add_done_callback(self._pending.discard)
 
     async def _read(self, response) -> None:
+        post = response.request.post_data
+        if post and "AdLibrarySearchPaginationQuery" in post:
+            self.pagination_statuses.append(response.status)
         try:
             body = await response.text()
         except Exception as exc:  # noqa: BLE001 — a body gone with a navigation is not an error
@@ -207,7 +211,6 @@ class _PlaywrightSession:
             return
         if ap.is_results_response(body):
             self._bodies.append(body)
-        post = response.request.post_data
         if ap.is_details_request(post):
             self._requests.append((post, body))
 

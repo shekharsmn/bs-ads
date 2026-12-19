@@ -108,6 +108,12 @@ class WorkspaceAuthController extends Controller
         Auth::login($user, true);
         $request->session()->regenerate();
 
+        $mcpAuthorization = $request->session()->get(\App\Http\Controllers\AuditMcpOAuthController::SESSION_KEY);
+        if (\App\Http\Controllers\AuditMcpOAuthController::enabled() && ($mcpAuthorization['requested_at'] ?? 0) >= now()->subMinutes(10)->timestamp) {
+            return redirect('/mcp/oauth/consent');
+        }
+        $request->session()->forget(\App\Http\Controllers\AuditMcpOAuthController::SESSION_KEY);
+
         return redirect()->away($frontend);
     }
 

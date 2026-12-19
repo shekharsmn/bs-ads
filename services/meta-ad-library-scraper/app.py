@@ -124,6 +124,10 @@ async def run_scraper(request: ScrapeRequest) -> dict:
             error = sanitize_log(stderr.decode("utf-8", errors="replace")[-4000:]) or "The scraper did not complete."
 
         safe_metadata = {key: value for key, value in metadata.items() if key not in {"url", "urls", "searches", "output_sha256"}}
+        safe_metadata["pagination"] = [
+            {key: search.get(key) for key in ("rows", "total_results", "has_next_page", "scrolls", "stop", "pagination_statuses")}
+            for search in metadata.get("searches", [])
+        ]
         return response(
             request.request_id,
             status,
