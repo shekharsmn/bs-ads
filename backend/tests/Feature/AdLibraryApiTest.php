@@ -28,6 +28,22 @@ class AdLibraryApiTest extends TestCase
         $this->actingAs($user)->getJson('/api/ad-library/searches')->assertNotFound();
     }
 
+    public function test_saved_results_and_export_keep_null_ranks_last_and_ties_stable(): void
+    {
+        $viewer = User::factory()->create(['role' => UserRole::Viewer]);
+        $run = $this->search($viewer)->runs()->create(['status' => 'partial', 'result_count' => 4]);
+        foreach ([['unranked', null], ['first', 1], ['second', 1], ['last', 2]] as [$id, $rank]) {
+            $run->results()->create(['library_ad_id' => $id, 'rank' => $rank, 'body' => $id, 'raw_payload' => ['ad_id' => $id]]);
+        }
+        $this->actingAs($viewer)->getJson('/api/ad-library/runs/'.$run->id.'/ads?per_page=2')->assertOk()
+            ->assertJsonPath('data.0.library_ad_id', 'first')->assertJsonPath('data.1.library_ad_id', 'second');
+        $this->getJson('/api/ad-library/runs/'.$run->id.'/ads?per_page=2&page=2')->assertOk()
+            ->assertJsonPath('data.0.library_ad_id', 'last')->assertJsonPath('data.1.library_ad_id', 'unranked');
+        $this->getJson('/api/ad-library/runs/'.$run->id.'/json')->assertOk()
+            ->assertJsonPath('ads.0.ad_id', 'first')->assertJsonPath('ads.1.ad_id', 'second')
+            ->assertJsonPath('ads.3.ad_id', 'unranked');
+    }
+
     public function test_manager_can_create_and_queue_competitor_search_without_a_client(): void
     {
         Queue::fake();

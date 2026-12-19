@@ -9,6 +9,7 @@ import re
 import signal
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -36,6 +37,8 @@ class ScrapeRequest(BaseModel):
     exact_phrase: bool = False
     details: bool = False
     max_results: int = Field(default=100, ge=1, le=500)
+    deadline_at: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    recovery_allowed: bool = True
 
     @model_validator(mode="after")
     def validate_search(self):
@@ -86,6 +89,10 @@ async def scrape(request: ScrapeRequest):
 
 
 async def run_scraper(request: ScrapeRequest) -> dict:
+    started = time.time()
+    deadline = min(request.deadline_at or started + SCRAPE_TIMEOUT_SECONDS, started + SCRAPE_TIMEOUT_SECONDS)
+    if deadline <= started:
+        return response(request.request_id, "failed", "timeout", [], error="The total 12-minute scrape budget expired.")
     with tempfile.TemporaryDirectory(prefix="ad-library-") as temp_dir:
         output = Path(temp_dir) / "ads.json"
         command = build_command(request, output)
@@ -96,18 +103,34 @@ async def run_scraper(request: ScrapeRequest) -> dict:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
+            env={**os.environ, "AD_LIBRARY_DEADLINE_AT": str(deadline), "AD_LIBRARY_RECOVERY_ALLOWED": "1" if request.recovery_allowed else "0"},
         )
+        communication = asyncio.create_task(process.communicate())
+        timed_out = False
         try:
-            _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=SCRAPE_TIMEOUT_SECONDS)
+            _stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout=max(0.01, deadline - time.time()))
         except asyncio.TimeoutError:
-            terminate_process_group(process)
-            await process.communicate()
-            return response(request.request_id, "failed", "timeout", [], error="The scrape exceeded 12 minutes.")
+            timed_out = True
+            stderr = b""
+        finally:
+            if process.returncode is None or os.name == "posix":
+                terminate_process_group(process)
+            # Reap before releasing admission, including cancellation/shutdown.
+            await asyncio.shield(communication)
 
-        ads = read_json(output, [])
+        ads = read_json(output, None)
+        checkpoint = read_json(Path(f"{output}.checkpoint.json"), None)
+        checkpoint_metadata = checkpoint if isinstance(checkpoint, dict) else {}
+        if checkpoint_metadata:
+            checkpoint = checkpoint_metadata.get("ads")
+        used_checkpoint = not isinstance(ads, list)
+        if used_checkpoint:
+            ads = checkpoint if isinstance(checkpoint, list) else []
         metadata = read_json(Path(f"{output}.meta.json"), {})
         if not metadata:
             metadata = read_json(Path(f"{output}.latest_attempt.meta.json"), {})
+        if not isinstance(metadata, dict):
+            metadata = {}
 
         upstream_status = metadata.get("status")
         status = {
@@ -116,24 +139,46 @@ async def run_scraper(request: ScrapeRequest) -> dict:
             "empty": "empty",
             "blocked": "blocked",
         }.get(upstream_status, "failed")
-        if process.returncode == 0 and ads and status == "failed":
-            status = "complete"
+        reason = metadata.get("stop_reason") or "browser_error"
+        if reason == "failed_pages":
+            reason = next((item.get("reason") for item in metadata.get("failed_urls", []) if isinstance(item, dict) and item.get("reason")), reason)
+        if timed_out or (used_checkpoint and time.time() >= deadline - 4):
+            reason = "timeout"
+            status = "partial" if ads else "failed"
+        elif (used_checkpoint and status != "blocked") or status == "failed" or (status == "blocked" and ads):
+            status = "partial" if ads else "failed"
+        if status in {"complete", "empty"} and not metadata:
+            status = "partial" if ads else "failed"
+
+        details_status = next((item.get("details") for item in metadata.get("searches", []) if isinstance(item, dict)), None)
+        if request.details and ads and status == "complete" and details_status != "done":
+            status, reason = "partial", "details_incomplete"
 
         error = None
-        if status in {"failed", "blocked"}:
-            error = sanitize_log(stderr.decode("utf-8", errors="replace")[-4000:]) or "The scraper did not complete."
+        recovery_attempts = max(checkpoint_metadata.get("recovery_attempts", 0), sum(item.get("recovery_attempts", 0) for item in metadata.get("searches", []) if isinstance(item, dict)))
+        if status in {"failed", "blocked", "partial"}:
+            descriptions = {"stalled": "Pagination stopped responding", "pagination_denied": "Meta denied the next page of results", "pagination_rate_limited": "Meta rate-limited the next page of results", "timeout": "The total 12-minute scrape budget expired", "blocked": "Meta did not allow this search", "parse_error": "Meta returned data the scraper could not read", "not_painted": "Meta results did not finish loading", "details_incomplete": "Ads were collected but optional details could not be completed"}
+            error = descriptions.get(reason, "The scraper did not finish collecting results") + f". {len(ads)} ads saved"
+            if recovery_attempts:
+                error += " after one recovery attempt"
+            error += "."
+            diagnostic = stderr.decode("utf-8", errors="replace")
+            pagination = [line for line in diagnostic.splitlines() if "[WARNING] Pagination advance=" in line]
+            recent = "\n".join(pagination[-3:]) if pagination else diagnostic[-4000:]
+            _log.warning("Scrape outcome request_id=%s reason=%s recovery_attempts=%s ads=%s duration_ms=%s diagnostic=%s", request.request_id, reason, recovery_attempts, len(ads), int((time.time() - started) * 1000), sanitize_log(recent))
 
         safe_metadata = {key: value for key, value in metadata.items() if key not in {"url", "urls", "searches", "output_sha256"}}
         safe_metadata["pagination"] = [
             {key: search.get(key) for key in ("rows", "total_results", "has_next_page", "scrolls", "stop", "pagination_statuses")}
-            for search in metadata.get("searches", [])
+            for search in metadata.get("searches", []) if isinstance(search, dict)
         ]
+        safe_metadata.update({"recovery_attempts": recovery_attempts, "details_status": details_status, "duration_ms": int((time.time() - started) * 1000)})
         return response(
             request.request_id,
             status,
-            metadata.get("stop_reason") or f"exit_{process.returncode}",
+            reason,
             ads if isinstance(ads, list) else [],
-            reported_total=metadata.get("total_results"),
+            reported_total=metadata.get("total_results", checkpoint_metadata.get("total_results")),
             capped=bool(metadata.get("capped", False)),
             metadata=safe_metadata,
             error=error,
@@ -166,7 +211,11 @@ def terminate_process_group(process) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (AttributeError, ProcessLookupError, PermissionError):
-        process.kill()
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
 
 
 def response(request_id: str, status: str, stop_reason: str, ads: list, *, reported_total=None, capped=False, metadata=None, error=None) -> dict:

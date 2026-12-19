@@ -9,6 +9,7 @@ use App\Services\WorkflowActivityService;
 use App\Services\WorkflowCoordinator;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
@@ -34,25 +35,44 @@ class RunAdLibraryScrapeJob implements ShouldQueue
 
     public function handle(AdLibraryProvider $provider, ?WorkflowActivityService $activities = null, ?WorkflowCoordinator $workflows = null): void
     {
+        // Longer than the job timeout, shorter than reservation expiry. A crashed
+        // worker cannot retain ownership past the next legitimate delivery.
+        $lock = Cache::lock('ad-library-run:'.$this->runId, $this->timeout + 30);
+        if (! $lock->get()) {
+            return;
+        }
+        try {
+            $this->scrape($provider, $activities, $workflows);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function scrape(AdLibraryProvider $provider, ?WorkflowActivityService $activities, ?WorkflowCoordinator $workflows): void
+    {
         $activities ??= app(WorkflowActivityService::class);
         $workflows ??= app(WorkflowCoordinator::class);
         $run = AdLibraryRun::with('search')->findOrFail($this->runId);
-        if (in_array($run->status, ['complete', 'partial', 'empty', 'blocked'], true)) {
+        if (in_array($run->status, ['complete', 'partial', 'empty', 'blocked', 'failed'], true)) {
             return;
         }
 
         $started = microtime(true);
-        $run->update(['status' => 'running', 'started_at' => now(), 'completed_at' => null, 'error_message' => null]);
-        $attempt = $workflows->start($activities->sync($run), 'scraping', 'ad-library-run:'.$run->id.':'.($this->job?->uuid() ?? Str::uuid()));
+        $metadata = $run->provider_metadata ?? [];
+        $metadata['request'] ??= $run->search->only(AdLibraryRun::REQUEST_FIELDS);
+        $metadata['retrying'] = false;
+        $run->update(['status' => 'running', 'started_at' => $run->started_at ?? now(), 'completed_at' => null, 'error_message' => null, 'provider_metadata' => $metadata]);
+        $attempt = $workflows->start($activities->sync($run), 'scraping', 'ad-library-run:'.$run->id.':'.($this->job?->attempts() ?? 1).':'.($this->job?->uuid() ?? Str::uuid()));
 
         try {
             $response = $provider->scrape($run);
             $status = $this->normalizeStatus($response);
 
             DB::transaction(function () use ($run, $response, $status) {
-                $run->results()->delete();
                 $seen = [];
-                foreach ($response['ads'] as $index => $ad) {
+                $existingResults = $run->results()->get()->keyBy('library_ad_id');
+                $nextRank = (int) $existingResults->max('rank') + 1;
+                foreach ($response['ads'] as $ad) {
                     if (! is_array($ad) || blank($ad['ad_id'] ?? null)) {
                         continue;
                     }
@@ -60,37 +80,64 @@ class RunAdLibraryScrapeJob implements ShouldQueue
                         continue;
                     }
                     $seen[(string) $ad['ad_id']] = true;
-                    $run->results()->create($this->resultPayload($ad, $index + 1));
+                    $existing = $existingResults->get((string) $ad['ad_id']);
+                    $payload = $this->resultPayload($ad, $existing ? $existing->rank : $nextRank++);
+                    if ($existing) {
+                        // Sparse recovery output must not erase richer creative details.
+                        $raw = array_filter($ad, fn ($value) => $value !== null && $value !== [] && $value !== '');
+                        foreach ($raw as $key => $value) {
+                            if (str_ends_with($key, '_json') && in_array($this->jsonValue($value), [null, []], true)) {
+                                unset($raw[$key]);
+                            }
+                        }
+                        $payload['raw_payload'] = array_replace($existing->raw_payload ?? [], $raw);
+                        $existing->update(array_filter($payload, fn ($value) => $value !== null && $value !== [] && $value !== ''));
+                    } else {
+                        $run->results()->create($payload);
+                    }
                 }
                 $count = $run->results()->count();
+                $finalStatus = $count > 0 && in_array($status, ['failed', 'empty', 'blocked'], true) ? 'partial' : $status;
                 $run->update([
-                    'status' => $status,
+                    'status' => $finalStatus,
                     'result_count' => $count,
-                    'reported_total' => $response['reported_total'] ?? null,
+                    'reported_total' => $response['reported_total'] ?? $run->reported_total,
                     'stop_reason' => $response['stop_reason'] ?? null,
-                    'capped' => (bool) ($response['capped'] ?? false),
-                    'provider_metadata' => $response['metadata'] ?? null,
-                    'error_message' => $response['error'] ?? null,
+                    'capped' => (bool) ($response['capped'] ?? $run->capped),
+                    'provider_metadata' => array_merge($run->provider_metadata ?? [], $response['metadata'] ?? [], ['retrying' => false]),
+                    'error_message' => isset($response['error']) ? $this->safeError(new \RuntimeException($response['error'])) : ($finalStatus === 'partial' ? 'The scrape stopped before all available ads could be collected.' : null),
                     'completed_at' => now(),
                 ]);
             });
-            $workflows->complete($attempt, $status);
+            $run->refresh();
+            if (in_array($run->status, ['failed', 'blocked'], true)) {
+                $workflows->fail($attempt, new \RuntimeException($run->error_message ?: 'The scraper did not complete.'), 'scrape_'.$run->status);
+            } else {
+                $workflows->complete($attempt, $run->status);
+            }
 
-            Log::info('Ad Library scrape finished', ['run_id' => $run->id, 'company_name' => $run->search?->company_name, 'status' => $status, 'result_count' => $run->fresh()->result_count, 'stop_reason' => $response['stop_reason'] ?? null, 'duration_ms' => (int) ((microtime(true) - $started) * 1000)]);
+            Log::info('Ad Library scrape finished', ['run_id' => $run->id, 'queue' => $this->queue, 'job_type' => self::class, 'company_name' => $run->search?->company_name, 'status' => $run->status, 'result_count' => $run->result_count, 'stop_reason' => $response['stop_reason'] ?? null, 'duration_ms' => (int) ((microtime(true) - $started) * 1000)]);
         } catch (TransientAdLibraryException $e) {
+            $run->update(['provider_metadata' => array_merge($run->provider_metadata ?? [], ['retrying' => true]), 'error_message' => $this->safeError($e)]);
             Log::warning('Ad Library scrape will retry', ['run_id' => $run->id, 'company_name' => $run->search?->company_name, 'duration_ms' => (int) ((microtime(true) - $started) * 1000)]);
             $workflows->fail($attempt, $e, 'scrape_retry', projectToActivity: false);
             throw $e;
         } catch (Throwable $e) {
-            $run->update(['status' => 'failed', 'error_message' => $this->safeError($e), 'completed_at' => now()]);
-            Log::error('Ad Library scrape failed', ['run_id' => $run->id, 'company_name' => $run->search?->company_name, 'duration_ms' => (int) ((microtime(true) - $started) * 1000)]);
+            $run->update(['status' => $run->results()->exists() ? 'partial' : 'failed', 'result_count' => $run->results()->count(), 'error_message' => $this->safeError($e), 'completed_at' => now()]);
+            Log::error('Ad Library scrape failed', ['run_id' => $run->id, 'queue' => $this->queue, 'job_type' => self::class, 'company_name' => $run->search?->company_name, 'duration_ms' => (int) ((microtime(true) - $started) * 1000)]);
             $workflows->fail($attempt, $e, 'scrape_failed');
         }
     }
 
     public function failed(?Throwable $exception): void
     {
-        AdLibraryRun::whereKey($this->runId)->whereIn('status', ['pending', 'running'])->update(['status' => 'failed', 'error_message' => $exception ? $this->safeError($exception) : 'The scraper job failed.', 'completed_at' => now()]);
+        $run = AdLibraryRun::find($this->runId);
+        if (! $run || ! in_array($run->status, ['pending', 'running'], true)) {
+            return;
+        }
+        $run->update(['status' => $run->results()->exists() ? 'partial' : 'failed', 'result_count' => $run->results()->count(), 'error_message' => $exception ? $this->safeError($exception) : 'The scraper job failed.', 'completed_at' => now(), 'provider_metadata' => array_merge($run->provider_metadata ?? [], ['retrying' => false])]);
+        app(WorkflowActivityService::class)->sync($run);
+        Log::error('Ad Library retries exhausted', ['run_id' => $this->runId, 'queue' => $this->queue, 'job_type' => self::class]);
     }
 
     private function normalizeStatus(array $response): string
@@ -105,7 +152,7 @@ class RunAdLibraryScrapeJob implements ShouldQueue
         $json = fn (string $key) => $this->jsonValue($ad[$key] ?? null);
 
         return [
-            'library_ad_id' => (string) $ad['ad_id'], 'rank' => $ad['position'] ?? $rank,
+            'library_ad_id' => (string) $ad['ad_id'], 'rank' => $rank,
             'advertiser_name' => $ad['advertiser_name'] ?? null, 'advertiser_page_id' => $ad['advertiser_page_id'] ?? null,
             'advertiser_url' => $ad['advertiser_url'] ?? null, 'advertiser_likes' => $ad['advertiser_likes'] ?? null,
             'title' => $ad['title'] ?? null, 'body' => $ad['body'] ?? null, 'product_url' => $ad['product_url'] ?? null,

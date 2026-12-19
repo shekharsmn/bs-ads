@@ -6,6 +6,8 @@ use Illuminate\Database\Eloquent\Model;
 
 class AdLibraryRun extends Model
 {
+    public const REQUEST_FIELDS = ['search_mode', 'query', 'advertiser_page_id', 'region', 'active_status', 'ad_type', 'exact_phrase', 'details', 'max_results'];
+
     protected $fillable = ['ad_library_search_id', 'requested_by', 'provider', 'status', 'result_count', 'reported_total', 'stop_reason', 'capped', 'error_message', 'provider_metadata', 'started_at', 'completed_at'];
 
     protected function casts(): array
