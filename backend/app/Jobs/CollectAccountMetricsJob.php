@@ -47,7 +47,10 @@ class CollectAccountMetricsJob implements ShouldBeUnique, ShouldQueue
 
     public function handle(PerformanceCollectionService $collector, AlertEngine $alerts, WorkflowActivityService $activities, WorkflowCoordinator $workflows, DataQualityMonitor $quality): void
     {
-        $account = AdAccount::with(['connection', 'client'])->findOrFail($this->adAccountId);
+        $account = AdAccount::with(['connection', 'client'])->find($this->adAccountId);
+        if (! $account || $account->temporary) {
+            return;
+        }
         $activity = $activities->beginMetricCollection($account);
         $attempt = $workflows->start($activity, 'collecting', 'metrics:'.$account->id.':'.$this->attempts().':'.($this->job?->uuid() ?? Str::uuid()));
         try {

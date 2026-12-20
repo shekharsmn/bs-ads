@@ -8,11 +8,13 @@ use App\Models\AdAccount;
 use App\Models\Client;
 use App\Models\PlatformConnection;
 use App\Services\ClientAccess;
+use App\Services\AuditMcp\TemporaryAuditAccounts;
 use App\Services\GoogleAdsAccountDiscovery;
 use App\Services\WorkloadQueue;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Enum;
@@ -90,7 +92,7 @@ class ConnectionController extends Controller
 
         $scope = $data['scope'] ?? $connection->scope;
         $clientId = $scope === 'client' ? (int) ($data['client_id'] ?? $connection->client_id) : null;
-        if ($scope === 'client' && $connection->adAccounts()->where('client_id', '!=', $clientId)->exists()) {
+        if ($scope === 'client' && $connection->adAccounts()->where(fn ($query) => $query->where('client_id', '!=', $clientId)->orWhereNull('client_id'))->exists()) {
             abort(422, 'Move or remove accounts assigned to other clients before limiting this connection to one client.');
         }
 
@@ -118,12 +120,16 @@ class ConnectionController extends Controller
                 $existing = $assigned->get($account['external_id']);
                 $account['assigned_account_id'] = $existing?->id;
                 $account['assigned_client'] = $existing?->client?->only(['id', 'name']);
+                $account['temporary'] = (bool) $existing?->temporary;
                 $account['reporting_objective'] = $existing?->reporting_objective?->value;
                 $account['effective_reporting_objective'] = $existing?->effective_reporting_objective;
 
                 return $account;
             }, $accounts);
             $connection->update(['status' => 'healthy', 'last_synced_at' => now(), 'last_healthy_at' => now(), 'last_error' => null]);
+            if ($connection->scope === 'agency') {
+                Cache::put('temporary-audit-discovery:'.$request->user()->id.':'.$connection->id, $accounts, now()->addMinutes(10));
+            }
 
             return ['accounts' => $accounts, 'warnings' => $connection->platform->value === 'google' ? $googleDiscovery->warnings() : []];
         } catch (\Throwable $e) {
@@ -137,8 +143,12 @@ class ConnectionController extends Controller
     {
         abort_unless($request->user()->isAdmin(), 403);
         $data = $request->validate(['client_id' => 'required|exists:clients,id', 'external_id' => 'required|string', 'manager_external_id' => 'nullable|string', 'name' => 'required|string', 'currency' => 'required|string|size:3', 'timezone' => 'required|timezone:all_with_bc', 'reporting_objective' => ['nullable', new Enum(ReportingObjective::class)], 'monthly_budget' => 'nullable|numeric|min:0']);
-        $this->ensureClientAssignment($connection, (int) $data['client_id']);
-        $account = AdAccount::updateOrCreate(['platform_connection_id' => $connection->id, 'external_id' => $data['external_id']], $data + ['platform' => $connection->platform->value, 'status' => 'active']);
+        $account = DB::transaction(function () use ($connection, $data) {
+            $locked = $this->lockPlatformConnections($connection);
+            $this->ensureClientAssignment($locked, (int) $data['client_id']);
+            $this->ensureNotTemporary($locked, $data['external_id']);
+            return AdAccount::updateOrCreate(['platform_connection_id' => $locked->id, 'external_id' => $data['external_id']], $data + ['platform' => $locked->platform->value, 'status' => 'active']);
+        });
         app(WorkloadQueue::class)->collection($account->id);
 
         return response()->json($account, 201);
@@ -158,12 +168,11 @@ class ConnectionController extends Controller
             'accounts.*.reporting_objective' => ['nullable', new Enum(ReportingObjective::class)],
             'accounts.*.monthly_budget' => 'nullable|numeric|min:0',
         ]);
-        foreach ($data['accounts'] as $account) {
-            $this->ensureClientAssignment($connection, (int) $account['client_id']);
-        }
-
         $accounts = DB::transaction(function () use ($connection, $data) {
+            $connection = $this->lockPlatformConnections($connection);
             return collect($data['accounts'])->map(function (array $account) use ($connection) {
+                $this->ensureClientAssignment($connection, (int) $account['client_id']);
+                $this->ensureNotTemporary($connection, $account['external_id']);
                 return AdAccount::updateOrCreate(
                     ['platform_connection_id' => $connection->id, 'external_id' => $account['external_id']],
                     $account + ['platform' => $connection->platform->value, 'status' => 'active']
@@ -186,6 +195,7 @@ class ConnectionController extends Controller
     public function destroyAccount(Request $request, AdAccount $account)
     {
         abort_unless($request->user()->isAdmin(), 403);
+        abort_if($account->temporary, 422, 'Remove this account from Temporary accounts.');
         $account->delete();
 
         return response()->noContent();
@@ -230,6 +240,69 @@ class ConnectionController extends Controller
         if ($connection->scope === 'client' && (int) $connection->client_id !== $clientId) {
             abort(422, 'A client-specific connection can only assign accounts to its selected client.');
         }
+    }
+
+    private function ensureNotTemporary(PlatformConnection $connection, string $externalId): void
+    {
+        abort_if(AdAccount::where('platform', $connection->platform->value)->where('external_id', $externalId)->where('temporary', true)->exists(), 422, 'Remove the temporary audit account before assigning it to a client.');
+    }
+
+    private function lockPlatformConnections(PlatformConnection $connection): PlatformConnection
+    {
+        return PlatformConnection::where('platform', $connection->platform->value)->orderBy('id')->lockForUpdate()->get()->findOrFail($connection->id);
+    }
+
+    public function temporaryAccounts(Request $request)
+    {
+        abort_unless($request->user()->isAdmin(), 403);
+
+        return AdAccount::where('temporary', true)->orderBy('name')->get()->map(fn ($account) => $account->toArray() + ['windows' => TemporaryAuditAccounts::windows($account->id)]);
+    }
+
+    public function addTemporaryAccount(Request $request, PlatformConnection $connection, TemporaryAuditAccounts $temporary)
+    {
+        abort_unless($request->user()->isAdmin(), 403);
+        abort_unless($connection->scope === 'agency' && $connection->client_id === null, 422, 'Use an agency connection for temporary accounts.');
+        $data = $request->validate(['external_id' => 'required|string|max:100', 'name' => 'nullable|string|max:255', 'reporting_objective' => ['nullable', new Enum(ReportingObjective::class)], 'target_costs' => 'nullable|array:leads,purchases,installs', 'target_costs.*' => 'numeric|min:0.01']);
+        $discovered = collect(Cache::get('temporary-audit-discovery:'.$request->user()->id.':'.$connection->id, []))->firstWhere('external_id', $data['external_id']);
+        abort_unless($discovered && ($discovered['selectable'] ?? false) && ! ($discovered['is_manager'] ?? false), 422, 'Discover accounts again and select an accessible ad account.');
+        abort_unless(! empty($discovered['currency']) && ! empty($discovered['timezone']), 422, 'The provider must supply an account currency and timezone.');
+
+        $account = Cache::lock('temporary-ad-account:'.$connection->platform->value.':'.$data['external_id'], 30)->block(5, fn () => DB::transaction(function () use ($connection, $data, $discovered) {
+            $locked = $this->lockPlatformConnections($connection);
+            abort_unless($locked->scope === 'agency' && $locked->client_id === null, 422);
+            abort_if(AdAccount::where('platform', $locked->platform->value)->where('external_id', $data['external_id'])->exists(), 422, 'This advertising account is already connected.');
+
+            return AdAccount::create([
+                'client_id' => null, 'temporary' => true, 'platform_connection_id' => $locked->id, 'platform' => $locked->platform->value,
+                'external_id' => $data['external_id'], 'manager_external_id' => $discovered['manager_external_id'] ?? null,
+                'name' => $data['name'] ?? $discovered['name'], 'currency' => $discovered['currency'], 'timezone' => $discovered['timezone'],
+                'status' => 'active', 'reporting_objective' => $data['reporting_objective'] ?? ReportingObjective::LeadGeneration->value,
+                'target_costs' => $data['target_costs'] ?? null,
+            ]);
+        }));
+        $history = $temporary->history($account, 60);
+
+        return response()->json(['account' => $account, 'collection' => $history], 201);
+    }
+
+    public function temporaryHistory(Request $request, AdAccount $account, TemporaryAuditAccounts $temporary)
+    {
+        abort_unless($request->user()->isAdmin() && $account->temporary, 403);
+        $data = $request->validate(['days' => 'required|integer|min:1|max:366', 'refresh' => 'sometimes|boolean']);
+
+        return $temporary->history($account, (int) $data['days'], (bool) ($data['refresh'] ?? false));
+    }
+
+    public function removeTemporaryAccount(Request $request, AdAccount $account)
+    {
+        abort_unless($request->user()->isAdmin() && $account->temporary, 403);
+        DB::transaction(function () use ($account) {
+            $current = AdAccount::where('temporary', true)->lockForUpdate()->findOrFail($account->id);
+            $current->delete();
+        });
+
+        return response()->noContent();
     }
 
     private function discoverMeta(PlatformConnection $connection): array

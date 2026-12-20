@@ -15,7 +15,8 @@ class AiGovernanceController extends Controller
         $start = now()->startOfMonth();
         $legacy = DB::table('gemini_request_logs')->where('created_at', '>=', $start)->selectRaw("COALESCE(provider, 'gemini') provider, COALESCE(model, 'legacy') model, COUNT(*) requests, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failures, COALESCE(SUM(estimated_cost),0) cost, AVG(latency_ms) average_latency, SUM(CASE WHEN estimated_cost IS NULL THEN 1 ELSE 0 END) unpriced")->groupBy('provider', 'model')->get();
         $audits = DB::table('ad_library_audit_ai_requests')->where('created_at', '>=', $start)->selectRaw("provider, model, COUNT(*) requests, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failures, COALESCE(SUM(estimated_cost),0) cost, AVG(latency_ms) average_latency, 0 unpriced")->groupBy('provider', 'model')->get();
-        $providers = $legacy->concat($audits)->groupBy(fn ($row) => $row->provider.':'.$row->model)->map(function ($rows) {
+        $creative = DB::table('mcp_creative_ai_usage')->where('created_at', '>=', $start)->selectRaw("provider, model, COUNT(*) requests, SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) failures, COALESCE(SUM(estimated_cost),0) cost, AVG(latency_ms) average_latency, SUM(CASE WHEN estimated_cost IS NULL THEN 1 ELSE 0 END) unpriced")->groupBy('provider', 'model')->get();
+        $providers = $legacy->concat($audits)->concat($creative)->groupBy(fn ($row) => $row->provider.':'.$row->model)->map(function ($rows) {
             $requests = $rows->sum('requests');
 
             return ['provider' => $rows->first()->provider, 'model' => $rows->first()->model, 'requests' => $requests, 'failures' => $rows->sum('failures'), 'failure_rate' => $requests ? round($rows->sum('failures') / $requests * 100, 1) : 0, 'estimated_cost' => round($rows->sum('cost'), 4), 'average_latency' => round($rows->avg('average_latency')), 'unpriced' => $rows->sum('unpriced')];

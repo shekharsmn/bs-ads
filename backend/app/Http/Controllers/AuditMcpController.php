@@ -3,6 +3,8 @@
 namespace App\Http\Controllers;
 
 use App\Services\AuditMcp\AuditEvidenceService;
+use App\Services\AuditMcp\CreativeAssetMedia;
+use App\Services\AuditMcp\GeminiCreativeAudit;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
@@ -12,7 +14,7 @@ class AuditMcpController extends Controller
 {
     private const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26'];
 
-    public function __invoke(Request $request, AuditMcpOAuthController $oauth, AuditEvidenceService $evidence)
+    public function __invoke(Request $request, AuditMcpOAuthController $oauth, AuditEvidenceService $evidence, CreativeAssetMedia $media, GeminiCreativeAudit $gemini)
     {
         abort_unless(AuditMcpOAuthController::enabled(), 404);
         $origin = $request->header('Origin');
@@ -33,7 +35,7 @@ class AuditMcpController extends Controller
         $method = $rpc['method'];
         if ($method === 'initialize') {
             $requested = $params['protocolVersion'] ?? null;
-            return $this->result($id, ['protocolVersion' => in_array($requested, self::PROTOCOL_VERSIONS, true) ? $requested : self::PROTOCOL_VERSIONS[0], 'capabilities' => ['tools' => ['listChanged' => false]], 'serverInfo' => ['name' => 'sharkads-account-audit', 'version' => '1.0.0'], 'instructions' => 'Read-only advertising audit. Begin by resolving client/account IDs and retrieving the overview; follow with targeted evidence. Prioritize five to eight quantified findings, including winning and wasteful creatives and actionable priorities. Use actual benchmarks and attribution, disclose missing coverage, and distinguish hypotheses from observed facts.']);
+            return $this->result($id, ['protocolVersion' => in_array($requested, self::PROTOCOL_VERSIONS, true) ? $requested : self::PROTOCOL_VERSIONS[0], 'capabilities' => ['tools' => ['listChanged' => false]], 'serverInfo' => ['name' => 'sharkads-account-audit', 'version' => '1.0.0'], 'instructions' => 'Advertising audit with read-only account tools and optional paid Gemini video analysis. Always present each new Gemini quote and wait for explicit user approval in ChatGPT before calling the paid tool. Begin by resolving client/account IDs and retrieving the overview; follow with targeted evidence. Prioritize five to eight quantified findings, including winning and wasteful creatives and actionable priorities. Use actual benchmarks and attribution, disclose missing coverage, and distinguish hypotheses from observed facts.']);
         }
         if ($method === 'ping') return $this->result($id, (object) []);
         if ($method === 'tools/list') return $this->result($id, ['tools' => $this->tools()]);
@@ -45,14 +47,31 @@ class AuditMcpController extends Controller
         $properties = $tools->get($name)['inputSchema']['properties'];
         if (array_diff_key($arguments, $properties)) return $this->toolError($id, 'Unexpected tool input fields.');
         try {
-            $output = $name === 'list_audit_scopes' ? $evidence->scopes($user, $arguments) : $evidence->read($user, $name, $arguments);
+            $blocks = [];
+            if ($name === 'get_creative_media') {
+                $result = $media->evidence($user, $arguments);
+                $output = $result['payload'];
+                $blocks = $result['content'];
+            } else {
+                $output = match ($name) {
+                    'list_audit_scopes' => $evidence->scopes($user, $arguments),
+                    'estimate_gemini_creative_analysis' => $gemini->estimate($user, $arguments),
+                    'run_gemini_creative_analysis' => $gemini->execute($user, $arguments),
+                    'get_gemini_creative_analysis' => $gemini->status($user, $arguments),
+                    default => $evidence->read($user, $name, $arguments),
+                };
+            }
             $text = json_encode($output, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
 
-            return $this->result($id, ['content' => [['type' => 'text', 'text' => $text]], 'structuredContent' => $output, 'isError' => false]);
+            return $this->result($id, ['content' => [['type' => 'text', 'text' => $text], ...$blocks], 'structuredContent' => $output, 'isError' => false]);
         } catch (ValidationException $exception) {
             return $this->toolError($id, implode(' ', collect($exception->errors())->flatten()->all()));
         } catch (HttpExceptionInterface $exception) {
-            return $this->toolError($id, in_array($exception->getStatusCode(), [403, 404], true) ? 'The requested scope or entity is unavailable to this user.' : 'Unable to retrieve audit evidence.');
+            return $this->toolError($id, match ($exception->getStatusCode()) {
+                403, 404 => 'The requested scope or entity is unavailable to this user.',
+                422 => $exception->getMessage(),
+                default => 'Unable to retrieve audit evidence.',
+            });
         } catch (Throwable $exception) {
             return $this->toolError($id, 'Unable to retrieve audit evidence. Try a narrower range or check source availability.');
         }
@@ -62,11 +81,17 @@ class AuditMcpController extends Controller
     {
         $date = ['type' => 'string', 'format' => 'date', 'description' => 'Calendar date YYYY-MM-DD.'];
         $id = ['type' => 'integer', 'minimum' => 1];
+        $index = ['type' => 'integer', 'minimum' => 0];
+        $quote = ['type' => 'string', 'format' => 'uuid'];
         $page = ['cursor' => ['type' => 'integer', 'minimum' => 0], 'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 100]];
         $scope = ['scope' => ['type' => 'string', 'enum' => ['account', 'client']], 'scope_id' => $id, 'start' => $date, 'end' => $date];
         $filters = ['parent_id' => $id, 'entity_ids' => ['type' => 'array', 'items' => $id, 'maxItems' => 100], 'status' => ['type' => 'string'], 'objective' => ['type' => 'string'], 'sort' => ['type' => 'string', 'enum' => ['spend', 'conversions', 'leads', 'purchases', 'conversion_value']]] + $page;
         $business = ['type' => 'object', 'properties' => ['objective' => ['type' => 'string'], 'persona' => ['type' => 'string'], 'target_cpa' => ['type' => 'number', 'minimum' => 0], 'target_cpl' => ['type' => 'number', 'minimum' => 0], 'target_roas' => ['type' => 'number', 'minimum' => 0], 'aov' => ['type' => 'number', 'minimum' => 0], 'qualified_leads' => ['type' => 'number', 'minimum' => 0], 'actual_sales' => ['type' => 'number', 'minimum' => 0]], 'additionalProperties' => false];
         $tools = [
+            ['get_creative_media', 'Retrieve actual static images or video frames and available audio using ad IDs and media indexes from creative performance. Report actual coverage.', ['account_id' => $id, 'ad_id' => $id, 'media_indexes' => ['type' => 'array', 'items' => $index, 'minItems' => 1, 'maxItems' => 3]], ['account_id', 'ad_id', 'media_indexes']],
+            ['estimate_gemini_creative_analysis', 'Free estimate for selected full video analyses, up to five videos. Present the cost and selected assets to the user and wait for explicit approval in ChatGPT for each new quote. No Gemini inference is performed.', ['account_id' => $id, 'items' => ['type' => 'array', 'minItems' => 1, 'maxItems' => 5, 'items' => ['type' => 'object', 'properties' => ['ad_id' => $id, 'media_index' => $index], 'required' => ['ad_id', 'media_index'], 'additionalProperties' => false]]], ['account_id', 'items']],
+            ['run_gemini_creative_analysis', 'Start paid Gemini video analysis only after the user explicitly confirms the cost for this exact quote in ChatGPT. Same quote is idempotent. Poll get_gemini_creative_analysis for results.', ['quote_id' => $quote, 'confirmed' => ['type' => 'boolean', 'enum' => [true]]], ['quote_id', 'confirmed']],
+            ['get_gemini_creative_analysis', 'Read approved Gemini video analysis status, findings and estimated billed cost. Does not start inference.', ['quote_id' => $quote], ['quote_id']],
             ['list_audit_scopes', 'Find accessible clients and advertising accounts by name. Use the returned numeric IDs in audit tools.', ['search' => ['type' => 'string'], 'platform' => ['type' => 'string', 'enum' => ['meta', 'google']]] + $page, []],
             ['get_audit_overview', 'Get account-level goals, spend, conversion metrics, current and comparison periods and monthly historical trends up to twelve months. Returns per-account values for clients. Default range is 30 completed days.', $scope + ['comparison_start' => $date, 'comparison_end' => $date, 'grain' => ['type' => 'string', 'enum' => ['day', 'week', 'month']], 'business_context' => $business], ['scope', 'scope_id']],
             ['get_entity_performance', 'Rank campaign, ad set/ad group or ad performance by spend or conversions, including paused entities with recorded spend. Use parent_id for specific drilldowns.', $scope + ['level' => ['type' => 'string', 'enum' => ['campaign', 'ad_group', 'ad']]] + $filters, ['scope', 'scope_id']],
@@ -75,7 +100,7 @@ class AuditMcpController extends Controller
             ['get_platform_diagnostics', 'Retrieve live native platform evidence for one account. Meta pixel_health accepts a pixel_id from conversion_actions to inspect browser/server signal volume and available event match quality. Other categories cover delivery, targeting, search queries, keywords, negatives, change history, video metrics and monthly history.', $scope + ['category' => ['type' => 'string', 'enum' => ['delivery', 'audience', 'placement', 'device', 'geo', 'search_terms', 'keywords', 'negatives', 'conversion_actions', 'pixel_health', 'change_history', 'creative_video', 'history']], 'campaign_id' => $id, 'pixel_id' => ['type' => 'string', 'pattern' => '^[0-9]{1,32}$'], 'limit' => $page['limit']], ['scope', 'scope_id', 'category']],
         ];
 
-        return array_map(fn ($tool) => ['name' => $tool[0], 'description' => $tool[1], 'inputSchema' => ['type' => 'object', 'properties' => $tool[2], 'required' => $tool[3], 'additionalProperties' => false], 'annotations' => ['readOnlyHint' => true, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true]], $tools);
+        return array_map(fn ($tool) => ['name' => $tool[0], 'description' => $tool[1], 'inputSchema' => ['type' => 'object', 'properties' => $tool[2], 'required' => $tool[3], 'additionalProperties' => false], 'annotations' => ['readOnlyHint' => $tool[0] !== 'run_gemini_creative_analysis', 'destructiveHint' => $tool[0] === 'run_gemini_creative_analysis', 'idempotentHint' => true, 'openWorldHint' => true]], $tools);
     }
 
     private function toolError(int|string $id, string $message)

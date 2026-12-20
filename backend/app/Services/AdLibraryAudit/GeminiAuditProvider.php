@@ -31,7 +31,52 @@ class GeminiAuditProvider implements AdLibraryAuditAiProvider, UrlContextAuditPr
         );
     }
 
-    private function generate(string $model, string $system, array $parts, array $schema, array $tools = []): AiResponse
+    public function generateVideoJson(string $model, string $system, string $prompt, array $schema, ?array $video, ?string $youtubeUrl, int $maxSeconds, int $maxOutputTokens): AiResponse
+    {
+        $fileName = null;
+        try {
+            if ($youtubeUrl !== null) {
+                $part = ['fileData' => ['fileUri' => $youtubeUrl], 'videoMetadata' => ['startOffset' => '0s', 'endOffset' => $maxSeconds.'s']];
+            } elseif ($video && strlen($video['data']) <= 12_000_000) {
+                $part = ['inlineData' => ['mimeType' => $video['mime'], 'data' => base64_encode($video['data'])]];
+            } elseif ($video) {
+                $base = rtrim(config('ad_library_audit.providers.gemini.base_url'), '/');
+                $key = config('ad_library_audit.providers.gemini.api_key');
+                $uploadBase = preg_replace('#/v1(?:beta)?$#', '/upload/v1beta', $base);
+                $start = Http::withHeaders(['x-goog-api-key' => $key, 'X-Goog-Upload-Protocol' => 'resumable', 'X-Goog-Upload-Command' => 'start', 'X-Goog-Upload-Header-Content-Length' => (string) strlen($video['data']), 'X-Goog-Upload-Header-Content-Type' => $video['mime']])->timeout(20)->post($uploadBase.'/files', ['file' => ['display_name' => 'MCP creative analysis']])->throw();
+                $uploadUrl = $start->header('X-Goog-Upload-URL');
+                if (! is_string($uploadUrl) || parse_url($uploadUrl, PHP_URL_SCHEME) !== 'https' || parse_url($uploadUrl, PHP_URL_HOST) !== parse_url($base, PHP_URL_HOST)) throw new TerminalAiException('Video upload could not be initialized.');
+                $uploaded = Http::withHeaders(['X-Goog-Upload-Command' => 'upload, finalize', 'X-Goog-Upload-Offset' => '0'])->timeout(60)->withBody($video['data'], $video['mime'])->post($uploadUrl)->throw()->json('file');
+                $fileName = $uploaded['name'] ?? null;
+                if (! is_string($fileName) || ! preg_match('#^files/[A-Za-z0-9_-]+$#', $fileName)) throw new TerminalAiException('Video upload returned an invalid file.');
+                \Illuminate\Support\Facades\DB::table('mcp_gemini_file_cleanup')->insertOrIgnore(['name' => $fileName, 'created_at' => now()]);
+                $file = $uploaded;
+                for ($i = 0; $i < 12 && ($file['state'] ?? '') === 'PROCESSING'; $i++) {
+                    sleep(2);
+                    $file = Http::withHeaders(['x-goog-api-key' => $key])->timeout(10)->get($base.'/'.$fileName)->throw()->json();
+                }
+                if (($file['state'] ?? '') !== 'ACTIVE' || empty($file['uri'])) throw new TerminalAiException('Video processing did not complete.');
+                $part = ['fileData' => ['fileUri' => $file['uri'], 'mimeType' => $video['mime']]];
+            } else {
+                throw new TerminalAiException('Video source is unavailable.');
+            }
+
+            return $this->generate($model, $system, [['text' => $prompt], $part], $schema, [], $maxOutputTokens);
+        } finally {
+            if ($fileName && preg_match('#^files/[A-Za-z0-9_-]+$#', $fileName)) {
+                try {
+                    $base = rtrim(config('ad_library_audit.providers.gemini.base_url'), '/');
+                    $response = Http::withHeaders(['x-goog-api-key' => config('ad_library_audit.providers.gemini.api_key')])->timeout(10)->retry(2, 250, null, false)->delete($base.'/'.$fileName);
+                    if ($response->status() !== 404) $response->throw();
+                    \Illuminate\Support\Facades\DB::table('mcp_gemini_file_cleanup')->where('name', $fileName)->delete();
+                } catch (\Throwable) {
+                    \Illuminate\Support\Facades\Log::warning('MCP Gemini temporary file cleanup unsuccessful. Provider retention applies.');
+                }
+            }
+        }
+    }
+
+    private function generate(string $model, string $system, array $parts, array $schema, array $tools = [], ?int $maxOutputTokens = null): AiResponse
     {
         $base = rtrim(config('ad_library_audit.providers.gemini.base_url'), '/');
         $key = rawurlencode((string) config('ad_library_audit.providers.gemini.api_key'));
@@ -43,6 +88,7 @@ class GeminiAuditProvider implements AdLibraryAuditAiProvider, UrlContextAuditPr
         if ($tools !== []) {
             $payload['tools'] = $tools;
         }
+        if ($maxOutputTokens !== null) $payload['generationConfig']['maxOutputTokens'] = $maxOutputTokens;
         try {
             $response = Http::timeout(180)->post("{$base}/models/{$model}:generateContent?key={$key}", $payload);
         } catch (ConnectionException $e) {
@@ -61,7 +107,7 @@ class GeminiAuditProvider implements AdLibraryAuditAiProvider, UrlContextAuditPr
         }
         $text = data_get($body, 'candidates.0.content.parts.0.text', '');
 
-        return new AiResponse($this->decodeJson($text), (int) data_get($body, 'usageMetadata.promptTokenCount', 0), (int) data_get($body, 'usageMetadata.candidatesTokenCount', 0));
+        return new AiResponse($this->decodeJson($text), (int) data_get($body, 'usageMetadata.promptTokenCount', 0), (int) data_get($body, 'usageMetadata.candidatesTokenCount', 0) + (int) data_get($body, 'usageMetadata.thoughtsTokenCount', 0));
     }
 
     private function geminiSchema(array $schema): array

@@ -28,11 +28,23 @@ curl -fsS https://sharkads.brandshark.in/.well-known/oauth-authorization-server
 
 The MCP endpoint must return a 401 with the resource metadata challenge when called without a token. With authorization, its Streamable HTTP endpoint accepts `initialize`, `ping`, `tools/list` and `tools/call`.
 
-In ChatGPT, go to [Plugins](https://chatgpt.com/plugins), select **+**, and choose **Add custom MCP server**. Enter the name `SharkAds Audit`, the URL `https://sharkads.brandshark.in/mcp`, and OAuth using the predefined client ID and secret above. Check the redirect URI shown by ChatGPT against the deployed exact allowlist; if it differs, add the exact URI before connecting. Create the plugin, review the six read-only tools, and authorize with work SSO and the consent screen. Workspace custom MCP permissions apply. For local testing, use a secure HTTPS tunnel and the tunnel's issuer/redirect settings.
+In ChatGPT, go to [Plugins](https://chatgpt.com/plugins), select **+**, and choose **Add custom MCP server**. Enter the name `SharkAds Audit`, the URL `https://sharkads.brandshark.in/mcp`, and OAuth using the predefined client ID and secret above. Check the redirect URI shown by ChatGPT against the deployed exact allowlist; if it differs, add the exact URI before connecting. Create the plugin, review the ten tools, including the optional paid Gemini tool, and authorize with work SSO and the consent screen. Workspace custom MCP permissions apply. For local testing, use a secure HTTPS tunnel and the tunnel's issuer/redirect settings.
 
 References: [OpenAI MCP authentication](https://developers.openai.com/plugins/build/auth) and [Connecting and testing MCP servers in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt).
 
 ## MCP tool contract
+
+### Temporary prospect accounts
+
+In Connections, use an agency Meta or Google connection and discover accounts. Select the reporting objective and choose **Add as temporary audit account**. SharkAds queues the previous 60 completed calendar days. The Temporary audit accounts section shows collection status, offers a 60-day refresh and 12-month history collection, and allows permanent removal. Audit-authorized staff can find these accounts using `list_audit_scopes`. Temporary accounts have no client, GA4 or Shopify context. Removing one deletes its stored account hierarchy, metrics, creative quotes and results, and revokes MCP access. Shared provider credentials are preserved. Anonymous AI cost records are retained for budget accounting.
+
+### Creative media and Gemini
+
+`get_creative_performance` returns indexed media metadata. Pass the returned account ID, ad ID and up to three media indexes to `get_creative_media` to retrieve available static images, carousel cards, timestamped video frames and an audio sample. Public YouTube assets expose their playback URL and thumbnail. Provider permissions, unavailable source files and media size/duration limits can reduce coverage.
+
+For deeper video analysis, enable a supported Gemini video model with current numeric input/output prices in AI Model Settings and configure the existing Gemini API key. `estimate_gemini_creative_analysis` takes an account ID and up to five selected ad/media-index pairs and produces a 15-minute USD quote. It makes no Gemini inference request. ChatGPT must display the quote and request explicit confirmation for that specific estimate before calling `run_gemini_creative_analysis` with the quote ID and confirmed=true. The paid tool is non-read-only and requests host approval. The server checks quote ownership, expiry, asset and model changes, and prevents duplicate runs. The host and model handle the interactive confirmation itself.
+
+Call `get_gemini_creative_analysis` to check progress and retrieve findings, token usage and estimated billed cost. Supported downloadable videos are limited to 50 MB and 180 seconds. Eligible public YouTube references use Gemini's native video input, capped at 180 seconds. Costs are approximate and provider results depend on availability. Ensure the existing collection and ad-library-analysis workers, scheduler and FFmpeg are running. After deploying the migration, refresh the existing ChatGPT app's tools so these four new tools are discoverable.
 
 | Tool | Use |
 | --- | --- |
@@ -63,4 +75,4 @@ The command queues bounded calendar-month windows that have missing dates, reusi
 
 ## Verification
 
-Run `php artisan test --filter=AuditMcpTest`. Use [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) against an authenticated deployed endpoint. Confirm OAuth resource metadata, PKCE authorization, token exchange, scope permissions, `tools/list`, all six tool calls, and restricted account IDs. Validate 30-day and 12-month totals against source platforms before relying on production audits. Review the results for true zeros versus missing date coverage, distinct conversion definitions, actual source currencies and media/configuration freshness. EMQ, CRM lead qualification, Merchant Center data and portions of native provider diagnostics may be unavailable, depending on integrations and permissions.
+Run `php artisan test --filter=AuditMcpTest`. Use [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) against an authenticated deployed endpoint. Confirm OAuth resource metadata, PKCE authorization, token exchange, scope permissions, `tools/list`, all ten tool calls, and restricted account IDs. Validate 30-day and 12-month totals against source platforms before relying on production audits. Review the results for true zeros versus missing date coverage, distinct conversion definitions, actual source currencies and media/configuration freshness. EMQ, CRM lead qualification, Merchant Center data and portions of native provider diagnostics may be unavailable, depending on integrations and permissions.

@@ -19,7 +19,8 @@ class AuditProviderDiagnostics
         }
         $key = 'audit-mcp:diagnostics:'.hash('sha256', json_encode([$account->id, $account->platform_connection_id, $category, $range, $limit, $campaignId, $pixelId]));
         try {
-            $result = Cache::remember($key, now()->addMinutes(15), fn () => $account->platform->value === 'meta' ? $this->meta($account, $category, $range, $limit, $campaignId, $pixelId) : $this->google($account, $category, $range, $limit, $campaignId));
+            $fetch = fn () => $account->platform->value === 'meta' ? $this->meta($account, $category, $range, $limit, $campaignId, $pixelId) : $this->google($account, $category, $range, $limit, $campaignId);
+            $result = $account->temporary ? $fetch() : Cache::remember($key, now()->addMinutes(15), $fetch);
 
             return $base + $result;
         } catch (Throwable $error) {

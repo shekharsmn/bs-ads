@@ -24,6 +24,11 @@ class MonitorAiBudgets extends Command
                     $query->where('reports.client_id', $policy->client_id);
                 }
                 $spent = (float) $query->sum('gemini_request_logs.estimated_cost');
+                $creative = DB::table('mcp_creative_ai_usage')->where('created_at', '>=', $month);
+                if ($policy->client_id) {
+                    $creative->where('client_id', $policy->client_id);
+                }
+                $spent += (float) $creative->sum('estimated_cost');
                 if (! $policy->client_id) {
                     $spent += (float) DB::table('ad_library_audit_ai_requests')->where('created_at', '>=', $month)->sum('estimated_cost');
                 }

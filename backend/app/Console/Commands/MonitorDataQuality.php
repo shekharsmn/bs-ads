@@ -14,7 +14,7 @@ class MonitorDataQuality extends Command
 
     public function handle(DataQualityMonitor $monitor): int
     {
-        AdAccount::with('client')->where('status', '!=', 'archived')->orderBy('id')->chunkById(100, fn ($accounts) => $accounts->each(fn ($account) => $monitor->inspect($account)));
+        AdAccount::with('client')->where('temporary', false)->where('status', '!=', 'archived')->orderBy('id')->chunkById(100, fn ($accounts) => $accounts->each(fn ($account) => $monitor->inspect($account)));
 
         return self::SUCCESS;
     }

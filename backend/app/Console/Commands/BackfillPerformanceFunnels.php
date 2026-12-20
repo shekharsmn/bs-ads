@@ -16,7 +16,7 @@ class BackfillPerformanceFunnels extends Command
     public function handle(WorkloadQueue $queue): int
     {
         $days = max(1, min(90, (int) $this->option('days')));
-        $accounts = AdAccount::query()->where('status', 'active')
+        $accounts = AdAccount::query()->where('status', 'active')->where('temporary', false)
             ->when($this->option('account'), fn ($query, $id) => $query->whereKey($id))
             ->orderBy('id')->get(['id', 'timezone']);
         $queued = 0;

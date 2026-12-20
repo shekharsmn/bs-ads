@@ -33,9 +33,9 @@ class AuditMcpTest extends TestCase
         $user = User::factory()->create(['role' => 'admin']);
         $token = $this->authorizeUser($user);
         $this->rpc($token, 'initialize', ['protocolVersion' => '2025-06-18'])->assertJsonPath('result.protocolVersion', '2025-06-18');
-        $response = $this->rpc($token, 'tools/list')->assertOk()->assertJsonCount(6, 'result.tools');
+        $response = $this->rpc($token, 'tools/list')->assertOk()->assertJsonCount(10, 'result.tools');
         foreach ($response->json('result.tools') as $tool) {
-            $this->assertTrue($tool['annotations']['readOnlyHint']);
+            $this->assertSame($tool['name'] !== 'run_gemini_creative_analysis', $tool['annotations']['readOnlyHint']);
         }
         $this->post('/mcp/oauth/revoke', ['client_id' => 'chatgpt-test', 'client_secret' => 'test-secret', 'token' => $token])->assertOk();
         $this->rpc($token, 'tools/list')->assertUnauthorized();
@@ -82,6 +82,82 @@ class AuditMcpTest extends TestCase
         $this->assertSame('2.5', $result['data']['rows'][0]['frequency']);
         $this->assertStringNotContainsString('fake-secret', json_encode($result));
         Http::assertSent(fn ($request) => $request->hasHeader('Authorization', 'Bearer fake-secret') && ! str_contains($request->url(), 'fake-secret'));
+    }
+
+    public function test_temporary_account_is_discoverable_and_removal_revokes_audit_access(): void
+    {
+        \Illuminate\Support\Facades\Queue::fake();
+        $admin = User::factory()->create(['role' => 'admin']);
+        $staff = User::factory()->create(['role' => 'marketer', 'run_performance_audits' => true]);
+        $connection = PlatformConnection::create(['platform' => 'meta', 'scope' => 'agency', 'name' => 'Agency', 'credentials' => ['access_token' => 'fake-secret'], 'status' => 'healthy']);
+        \Illuminate\Support\Facades\Cache::put('temporary-audit-discovery:'.$admin->id.':'.$connection->id, [['external_id' => 'act_1234', 'name' => 'Prospect', 'currency' => 'INR', 'timezone' => 'Asia/Kolkata', 'selectable' => true]], 600);
+        $this->actingAs($admin);
+        $accountId = $this->postJson('/api/connections/'.$connection->id.'/temporary-accounts', ['external_id' => 'act_1234'])->assertCreated()->assertJsonPath('account.temporary', true)->json('account.id');
+        $this->assertDatabaseCount('temporary_audit_windows', 2);
+        $account = AdAccount::findOrFail($accountId);
+        $this->assertNull($account->client_id);
+        $this->snapshot($account, '2026-12-01', 100, 10, 1);
+        $token = $this->authorizeUser($staff);
+        $this->rpc($token, 'tools/call', ['name' => 'list_audit_scopes', 'arguments' => []])->assertJsonPath('result.structuredContent.rows.0.temporary', true);
+        $arguments = ['scope' => 'account', 'scope_id' => $accountId];
+        $this->rpc($token, 'tools/call', ['name' => 'get_audit_overview', 'arguments' => $arguments])->assertJsonPath('result.isError', false);
+        $this->actingAs($admin)->deleteJson('/api/temporary-audit-accounts/'.$accountId)->assertNoContent();
+        $this->assertDatabaseMissing('ad_accounts', ['id' => $accountId]);
+        $this->assertDatabaseMissing('metric_snapshots', ['ad_account_id' => $accountId]);
+        $this->assertDatabaseMissing('temporary_audit_windows', ['ad_account_id' => $accountId]);
+        $this->assertDatabaseHas('platform_connections', ['id' => $connection->id]);
+        $this->rpc($token, 'tools/call', ['name' => 'get_audit_overview', 'arguments' => $arguments])->assertJsonPath('result.isError', true);
+    }
+
+    public function test_gemini_estimate_does_not_infer_and_execution_requires_confirmation_once(): void
+    {
+        Http::fake(['*' => Http::response(['candidates' => [['content' => ['parts' => [['text' => '{"hook":"Opening scene"}']]]]], 'usageMetadata' => ['promptTokenCount' => 1200, 'candidatesTokenCount' => 100]])]);
+        \Illuminate\Support\Facades\Queue::fake();
+        config(['ad_library_audit.providers.gemini.api_key' => 'test-key']);
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Video', 'slug' => 'video']);
+        $account = $this->account($client, 'google', '123');
+        $campaign = Campaign::create(['ad_account_id' => $account->id, 'external_id' => 'c1', 'name' => 'Campaign', 'status' => 'ACTIVE']);
+        $group = \App\Models\AdGroup::create(['campaign_id' => $campaign->id, 'external_id' => 'g1', 'name' => 'Group', 'status' => 'ACTIVE']);
+        $ad = \App\Models\Ad::create(['ad_group_id' => $group->id, 'external_id' => 'a1', 'name' => 'Video', 'status' => 'ACTIVE', 'creative' => ['media' => [['type' => 'youtube_video', 'provider_url' => 'https://www.youtube.com/watch?v=abcdefghijk']]]]);
+        \App\Models\AiModel::updateOrCreate(['provider' => 'gemini', 'model' => 'gemini-2.5-flash'], ['label' => 'Flash', 'capabilities' => ['video'], 'enabled' => true, 'is_default' => true, 'input_price' => 0.3, 'output_price' => 2.5]);
+        $token = $this->authorizeUser($user);
+        $estimate = $this->rpc($token, 'tools/call', ['name' => 'estimate_gemini_creative_analysis', 'arguments' => ['account_id' => $account->id, 'items' => [['ad_id' => $ad->id, 'media_index' => 0]]]])->assertJsonPath('result.isError', false)->assertJsonPath('result.structuredContent.requires_confirmation', true);
+        $quote = $estimate->json('result.structuredContent.quote_id');
+        Http::assertNothingSent();
+        $this->rpc($token, 'tools/call', ['name' => 'run_gemini_creative_analysis', 'arguments' => ['quote_id' => $quote, 'confirmed' => false]])->assertJsonPath('result.isError', true);
+        \Illuminate\Support\Facades\Queue::assertNothingPushed();
+        $run = ['name' => 'run_gemini_creative_analysis', 'arguments' => ['quote_id' => $quote, 'confirmed' => true]];
+        $this->rpc($token, 'tools/call', $run)->assertJsonPath('result.structuredContent.runs.0.status', 'pending');
+        $this->rpc($token, 'tools/call', $run)->assertJsonPath('result.structuredContent.runs.0.status', 'pending');
+        \Illuminate\Support\Facades\Queue::assertPushed(\App\Jobs\RunMcpCreativeAnalysisJob::class, 1);
+        $this->assertDatabaseCount('mcp_creative_runs', 1);
+        Http::assertNothingSent();
+        $runId = \Illuminate\Support\Facades\DB::table('mcp_creative_runs')->value('id');
+        app(\App\Services\AuditMcp\GeminiCreativeAudit::class)->run($runId);
+        $this->rpc($token, 'tools/call', ['name' => 'get_gemini_creative_analysis', 'arguments' => ['quote_id' => $quote]])->assertJsonPath('result.structuredContent.runs.0.status', 'complete')->assertJsonPath('result.structuredContent.runs.0.result.findings.hook', 'Opening scene');
+        $this->assertDatabaseCount('mcp_creative_ai_usage', 1);
+    }
+
+    public function test_creative_media_returns_actual_images_and_enforces_account_scope(): void
+    {
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Images', 'slug' => 'images']);
+        $account = $this->account($client, 'meta', '123');
+        $other = $this->account($client, 'meta', '456');
+        $campaign = Campaign::create(['ad_account_id' => $account->id, 'external_id' => 'c1', 'name' => 'Campaign', 'status' => 'ACTIVE']);
+        $group = \App\Models\AdGroup::create(['campaign_id' => $campaign->id, 'external_id' => 'g1', 'name' => 'Group', 'status' => 'ACTIVE']);
+        $url = 'https://scontent.example.fbcdn.net/creative.png';
+        $ad = \App\Models\Ad::create(['ad_group_id' => $group->id, 'external_id' => 'a1', 'name' => 'Static', 'status' => 'ACTIVE', 'creative' => ['media' => [['type' => 'image', 'source_url' => $url]]]]);
+        $png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1cAAAAASUVORK5CYII=';
+        $this->mock(\App\Services\AdLibraryAudit\SafePublicUrl::class)->shouldReceive('assert')->once()->with($url)->andReturn($url);
+        Http::fake([$url => Http::response(base64_decode($png), 200, ['Content-Type' => 'image/png'])]);
+        $token = $this->authorizeUser($user);
+        $args = ['account_id' => $account->id, 'ad_id' => $ad->id, 'media_indexes' => [0]];
+        $this->rpc($token, 'tools/call', ['name' => 'get_creative_media', 'arguments' => $args])->assertJsonPath('result.structuredContent.assets.0.status', 'actual_image')->assertJsonPath('result.content.2.type', 'image')->assertJsonPath('result.content.2.data', $png);
+        $args['account_id'] = $other->id;
+        $this->rpc($token, 'tools/call', ['name' => 'get_creative_media', 'arguments' => $args])->assertJsonPath('result.isError', true);
+        Http::assertSentCount(1);
     }
 
     public function test_pixel_diagnostics_scope_and_partial_permissions(): void

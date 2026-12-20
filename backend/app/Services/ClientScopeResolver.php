@@ -20,6 +20,8 @@ class ClientScopeResolver
             ? AdAccount::findOrFail($scope['ad_account_id'])
             : $campaign?->adAccount;
 
+        abort_if($account?->temporary || $campaign?->adAccount?->temporary, 403, 'Temporary accounts are only available for audit.');
+
         $clientIds = collect([
             $scope['client_id'] ?? null,
             $account?->client_id,

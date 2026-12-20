@@ -18,6 +18,7 @@ Schedule::call(function () {
 })->name('operations-heartbeats')->everyMinute()->onOneServer()->withoutOverlapping(2);
 
 Schedule::command('workflows:reconcile-stale')->everyFiveMinutes()->onOneServer()->withoutOverlapping(4);
+Schedule::command('audit-mcp:cleanup-gemini-files')->hourly()->onOneServer()->withoutOverlapping();
 
 Schedule::command('performance:heartbeat')
     ->hourly()

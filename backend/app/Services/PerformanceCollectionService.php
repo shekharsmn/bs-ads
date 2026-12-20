@@ -32,6 +32,10 @@ class PerformanceCollectionService
         $rows = $account->platform === Platform::Google ? $this->google($account, $start, $end) : $this->meta($account, $start, $end);
         $hierarchy = $account->platform === Platform::Google ? $this->googleHierarchy($account, $start, $end) : $this->metaHierarchy($account, $start, $end);
         DB::transaction(function () use ($account, $rows, $hierarchy) {
+            // A temporary account may be removed while its provider requests are in flight.
+            if ($account->temporary && ! AdAccount::whereKey($account->id)->where('temporary', true)->where('status', 'active')->lockForUpdate()->first(['id'])) {
+                return;
+            }
             $now = now();
             $campaignRows = collect($rows)->map(fn ($row) => [
                 'ad_account_id' => $account->id, 'external_id' => (string) $row['campaign_external_id'],

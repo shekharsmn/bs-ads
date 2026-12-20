@@ -13,7 +13,7 @@ use Illuminate\Validation\ValidationException;
 class AiModelController extends Controller
 {
     private const PROVIDERS = ['gemini', 'openai', 'anthropic'];
-    private const CAPABILITIES = ['text', 'vision', 'audio', 'structured_json'];
+    private const CAPABILITIES = ['text', 'vision', 'audio', 'video', 'structured_json'];
 
     public function index()
     {

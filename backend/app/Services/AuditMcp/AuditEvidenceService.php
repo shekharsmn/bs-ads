@@ -28,7 +28,12 @@ class AuditEvidenceService
     public function scopes(User $user, array $input): array
     {
         $data = Validator::make($input, ['search' => 'sometimes|string|max:100', 'platform' => 'sometimes|in:meta,google', 'cursor' => 'sometimes|integer|min:0', 'limit' => 'sometimes|integer|min:1|max:100'])->validate();
-        $accounts = AdAccount::query()->with('client:id,name,objective,goals,primary_analytics_connection_id')->whereIn('client_id', ClientAccess::clientsFor($user)->select('clients.id'));
+        $accounts = AdAccount::query()->with('client:id,name,objective,goals,primary_analytics_connection_id')->where(function ($query) use ($user) {
+            $query->whereIn('client_id', ClientAccess::clientsFor($user)->select('clients.id'));
+            if ($user->canRunPerformanceAudits() && ! $user->isClient()) {
+                $query->orWhere(fn ($temp) => $temp->where('temporary', true)->whereNull('client_id')->where('status', 'active'));
+            }
+        });
         if (! empty($data['search'])) {
             $search = '%'.$data['search'].'%';
             $accounts->where(fn ($query) => $query->where('name', 'like', $search)->orWhere('external_id', 'like', $search)->orWhereHas('client', fn ($query) => $query->where('name', 'like', $search)));
@@ -74,9 +79,9 @@ class AuditEvidenceService
             throw ValidationException::withMessages(['scope' => 'Platform diagnostics require an individual account.']);
         }
         $range = [$start->toDateString(), $end->toDateString()];
-        $base = ['scope' => $data['scope'], 'scope_id' => (int) $data['scope_id'], 'client_id' => $client->id, 'period' => ['start' => $range[0], 'end' => $range[1], 'timezone' => $timezone], 'as_of' => now()->toIso8601String(), 'attribution' => 'Platform-reported conversions and conversion value; accounts retain separate attribution.', 'metric_definitions' => ['ctr' => 'All clicks divided by impressions (%)', 'link_ctr' => 'Reported link clicks divided by impressions (%)', 'conversion_rate' => 'Canonical conversions divided by all clicks (%)', 'roas' => 'Attributed conversion value divided by spend', 'reach_frequency' => 'Only provider-native period values are valid. Use platform diagnostics.']];
+        $base = ['scope' => $data['scope'], 'scope_id' => (int) $data['scope_id'], 'client_id' => $client?->id, 'temporary' => $client === null, 'period' => ['start' => $range[0], 'end' => $range[1], 'timezone' => $timezone], 'as_of' => now()->toIso8601String(), 'attribution' => 'Platform-reported conversions and conversion value; accounts retain separate attribution.', 'metric_definitions' => ['ctr' => 'All clicks divided by impressions (%)', 'link_ctr' => 'Reported link clicks divided by impressions (%)', 'conversion_rate' => 'Canonical conversions divided by all clicks (%)', 'roas' => 'Attributed conversion value divided by spend', 'reach_frequency' => 'Only provider-native period values are valid. Use platform diagnostics.']];
 
-        return $base + match ($tool) {
+        $result = $base + match ($tool) {
             'get_audit_overview' => $this->overview($client, $accounts, $start, $end, $data),
             'get_entity_performance' => $this->entities($accounts, $range, $data, false),
             'get_creative_performance' => $this->entities($accounts, $range, $data + ['level' => 'ad'], true),
@@ -84,13 +89,16 @@ class AuditEvidenceService
             'get_platform_diagnostics' => $this->diagnostics($accounts->first(), $range, $data),
             default => throw ValidationException::withMessages(['tool' => 'Unknown audit tool.']),
         };
+        if ($data['scope'] === 'account') AuditAccountAccess::authorize($user, (int) $data['scope_id']);
+
+        return $result;
     }
 
     private function resolve(User $user, string $scope, int $identifier): array
     {
         if ($scope === 'account') {
-            $account = AdAccount::query()->with('client')->findOrFail($identifier);
-            $client = ClientAccess::authorize($user, $account->client);
+            $account = AuditAccountAccess::authorize($user, $identifier);
+            $client = $account->client;
 
             return [$client, collect([$account])];
         }
@@ -108,7 +116,7 @@ class AuditEvidenceService
 
     private function account(AdAccount $account): array
     {
-        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'effective_reporting_objective', 'monthly_budget', 'target_costs', 'last_collected_at']) + ['client' => $account->client?->only(['id', 'name', 'objective', 'goals']), 'ga4_connected' => (bool) $account->client?->primary_analytics_connection_id];
+        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'temporary', 'effective_reporting_objective', 'monthly_budget', 'target_costs', 'last_collected_at']) + ['client' => $account->client?->only(['id', 'name', 'objective', 'goals']), 'ga4_connected' => (bool) $account->client?->primary_analytics_connection_id, 'collection_windows' => $account->temporary ? TemporaryAuditAccounts::windows($account->id) : null];
     }
 
     private function query(Collection $accounts, string $level, array $range)
@@ -156,7 +164,7 @@ class AuditEvidenceService
         })->all();
     }
 
-    private function overview(Client $client, Collection $accounts, CarbonImmutable $start, CarbonImmutable $end, array $data): array
+    private function overview(?Client $client, Collection $accounts, CarbonImmutable $start, CarbonImmutable $end, array $data): array
     {
         $range = [$start->toDateString(), $end->toDateString()];
         $days = (int) $start->diffInDays($end) + 1;
@@ -179,7 +187,7 @@ class AuditEvidenceService
         });
         $spendGroups = $accountRows->groupBy(fn ($row) => $row['account']['currency'])->map(fn ($rows, $currency) => ['currency' => $currency, 'observed_spend' => $rows->whereNotNull('current')->sum('current.spend'), 'accounts_with_metrics' => $rows->whereNotNull('current')->count(), 'account_count' => $rows->count()])->values();
 
-        return ['client' => $client->only(['id', 'name', 'objective', 'goals']), 'user_business_context' => $data['business_context'] ?? null, 'comparison_period' => ['start' => $comparison[0], 'end' => $comparison[1]], 'history_period' => ['start' => $historyRange[0], 'end' => $historyRange[1]], 'accounts' => $accountRows->all(), 'spend_by_currency' => $spendGroups->all(), 'coverage' => $this->coverage($accounts, 'account', $range), 'comparison_coverage' => $this->coverage($accounts, 'account', $comparison), 'history_note' => 'Missing dates are not zero. For native historical account aggregates use get_platform_diagnostics category history.'];
+        return ['client' => $client?->only(['id', 'name', 'objective', 'goals']), 'user_business_context' => $data['business_context'] ?? null, 'comparison_period' => ['start' => $comparison[0], 'end' => $comparison[1]], 'history_period' => ['start' => $historyRange[0], 'end' => $historyRange[1]], 'accounts' => $accountRows->all(), 'spend_by_currency' => $spendGroups->all(), 'coverage' => $this->coverage($accounts, 'account', $range), 'comparison_coverage' => $this->coverage($accounts, 'account', $comparison), 'history_note' => 'Missing dates are not zero. For native historical account aggregates use get_platform_diagnostics category history. For temporary accounts, admins can load additional normalized history in Connections.'];
     }
 
     private function dailySeries(Collection $accounts, array $range, string $grain): array
@@ -253,8 +261,9 @@ class AuditEvidenceService
     private function creativeContent(array $creative): array
     {
         $result = array_intersect_key($creative, array_flip(['creative_id', 'type', 'format', 'headline', 'headlines', 'descriptions', 'body', 'message', 'primary_text', 'primary_texts', 'title', 'call_to_action', 'cta', 'destination_url', 'destination_urls', 'final_urls', 'link_url', 'concept', 'persona', 'angle', 'analysis']));
-        $result['media'] = collect($creative['media'] ?? [])->filter(fn ($item) => is_array($item))->take(10)->map(function ($item) {
+        $result['media'] = collect($creative['media'] ?? [])->filter(fn ($item) => is_array($item))->take(10)->map(function ($item, $index) {
             $media = array_intersect_key($item, array_flip(['type', 'asset_id', 'video_id', 'name', 'title', 'description', 'provider']));
+            $media['media_index'] = $index;
             foreach (['preview_url', 'provider_url'] as $field) {
                 $url = $item[$field] ?? null;
                 $host = is_string($url) ? strtolower((string) parse_url($url, PHP_URL_HOST)) : '';
@@ -267,13 +276,16 @@ class AuditEvidenceService
         return $result;
     }
 
-    private function tracking(Client $client, Collection $accounts, array $range): array
+    private function tracking(?Client $client, Collection $accounts, array $range): array
     {
         $platforms = $accounts->map(function ($account) use ($range, $accounts) {
             $row = $this->sums($this->query(collect([$account]), 'account', $range))->first();
             $metrics = $this->metrics($row);
             return ['account' => $this->account($account), 'funnel' => $metrics === null ? null : array_intersect_key($metrics, array_flip(['impressions', 'clicks', 'link_clicks', 'page_visits', 'add_to_carts', 'checkouts', 'funnel_leads', 'funnel_purchases'])), 'conversion_mappings' => ConversionMapping::where('client_id', $account->client_id)->where('platform', $account->platform->value)->where('active', true)->get(['external_action', 'canonical_metric', 'weight', 'version']), 'provider_tracking' => $accounts->count() === 1 ? $this->providers->read($account, 'conversion_actions', $range, 50) : ['status' => 'requires_account_drilldown', 'reason' => 'Use get_platform_diagnostics category conversion_actions on this individual account.']];
         });
+        if ($client === null) {
+            return ['platforms' => $platforms->all(), 'coverage' => $this->coverage($accounts, 'account', $range), 'ga4' => ['status' => 'unavailable', 'reason' => 'Temporary accounts have no client analytics.'], 'shopify' => ['status' => 'unavailable'], 'qualified_crm_leads' => ['status' => 'unavailable']];
+        }
         $ga4Query = DB::table('client_analytics_snapshots')->where('client_id', $client->id)->where('analytics_connection_id', $client->primary_analytics_connection_id)->whereBetween('metric_date', $range);
         $ga4 = $ga4Query->select('channel_group')->selectRaw('SUM(sessions) AS sessions, SUM(add_to_carts) AS add_to_carts, SUM(checkouts) AS checkouts, SUM(purchases) AS purchases, SUM(leads) AS leads, MIN(metric_date) AS first_date, MAX(metric_date) AS last_date, COUNT(DISTINCT metric_date) AS observed_days, MAX(collected_at) AS freshness')->groupBy('channel_group')->get();
         $stores = config('shopify.enabled') ? Store::where('client_id', $client->id)->get()->map(fn (Store $store) => $this->commerce->report($store, ['period' => 'custom', 'from' => $range[0], 'to' => $range[1]]))->all() : [];

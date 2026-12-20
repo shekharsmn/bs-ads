@@ -38,6 +38,7 @@ export default function ConnectionsPage() {
   const [selection, setSelection] = useState({})
   const [busyConnectionId, setBusyConnectionId] = useState(null)
   const [pendingDelete, setPendingDelete] = useState(null)
+  const [pendingTemporaryDelete, setPendingTemporaryDelete] = useState(null)
   const [editingConnection, setEditingConnection] = useState(null)
   const [editMode, setEditMode] = useState('edit')
   const [editForm, setEditForm] = useState({ name: '', scope: 'agency', client_id: '', access_token: '', app_id: '', app_secret: '' })
@@ -51,6 +52,24 @@ export default function ConnectionsPage() {
   const clients = useQuery({ queryKey: ['clients'], queryFn: () => api.getClients().then(response => response.data) })
   const filters = { client_id: search.get('client_id') || undefined, ad_account_id: search.get('ad_account_id') || undefined, platform: search.get('platform') || undefined, status: search.get('status') || undefined }
   const connections = useQuery({ queryKey: ['connections', filters], queryFn: () => api.getConnections(filters).then(response => response.data) })
+  const temporaryAccounts = useQuery({ queryKey: ['temporary-audit-accounts'], enabled: user?.role === 'admin', queryFn: () => api.getTemporaryAuditAccounts().then(response => response.data), refetchInterval: 10000 })
+  const temporaryAction = useMutation({
+    mutationFn: ({ connection, account, action }) => action === 'add'
+      ? api.addTemporaryAuditAccount(connection.id, { external_id: account.external_id, reporting_objective: selection[account.external_id]?.reporting_objective || 'lead_gen' })
+      : action === 'remove' ? api.removeTemporaryAuditAccount(account.id)
+        : api.loadTemporaryAuditHistory(account.id, action === 'refresh' ? 60 : 365, action === 'refresh'),
+    onSuccess: async (_, { connection, account, action }) => {
+      setPendingTemporaryDelete(null)
+      await qc.invalidateQueries({ queryKey: ['temporary-audit-accounts'] })
+      if (action === 'add') {
+        setDiscovered(current => ({ ...current, [connection.id]: (current[connection.id] || []).map(item => item.external_id === account.external_id ? { ...item, temporary: true, assigned_account_id: true } : item) }))
+        setSelection(current => ({ ...current, [account.external_id]: { ...current[account.external_id], selected: false } }))
+      }
+      if (action === 'remove') setDiscovered({})
+      await qc.invalidateQueries({ queryKey: ['connections'] })
+    },
+    onError: requestError => setError(requestError.response?.data?.message || 'Temporary account action failed.'),
+  })
   const analyticsConnections = useQuery({ queryKey: ['analytics-connections'], queryFn: () => api.getAnalyticsConnections().then(response => response.data) })
   const clientList = clients.data || []
   const hasClients = clientList.length > 0
@@ -406,19 +425,26 @@ export default function ConnectionsPage() {
 
         {isOpen && accounts && <div className="account-picker">
           <div className="account-picker-head"><div><strong>Accessible accounts</strong><small>{connection.platform === 'google' ? 'Manager accounts organize the hierarchy; select client accounts to import.' : 'Select the ad accounts to import.'}</small></div><button className="ops-primary" disabled={!hasClients || !assignmentsComplete || assign.isPending} onClick={() => assign.mutate(connection)}><Check size={14}/> Assign {selectedCount || ''}</button></div>
-          {!hasClients && <div className="account-picker-empty">Create a client before assigning discovered ad accounts.</div>}
+          {!hasClients && <div className="account-picker-empty">Create a client to assign accounts, or add an agency account as a temporary audit account.</div>}
           <div className="account-picker-list">{accounts.map(account => account.is_manager
             ? <div className="manager-account" key={account.external_id} style={{ paddingLeft: `${12 + account.level * 18}px` }}><span>Manager</span><strong>{account.name}</strong><small>{account.external_id}</small></div>
             : <label className="discovered-account has-objective" key={account.external_id} style={{ paddingLeft: `${12 + account.level * 18}px` }}>
-              <input type="checkbox" disabled={!hasClients} checked={Boolean(selection[account.external_id]?.selected)} onChange={event => updateSelection(account.external_id, { selected: event.target.checked })}/>
+              <input type="checkbox" disabled={!hasClients || account.temporary} checked={Boolean(selection[account.external_id]?.selected)} onChange={event => updateSelection(account.external_id, { selected: event.target.checked })}/>
               <span><strong>{account.name}</strong><small>{account.external_id} · {account.currency || 'uses client currency'} · {account.timezone || 'uses client timezone'}{account.assigned_client ? ` · assigned to ${account.assigned_client.name}` : ''}</small></span>
-              <select disabled={!hasClients || connection.scope === 'client'} aria-label={`Client for ${account.name}`} value={selection[account.external_id]?.client_id || ''} onChange={event => updateSelection(account.external_id, { client_id: event.target.value })}><option value="">Choose client</option>{assignableClients.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
-              <select disabled={!hasClients} aria-label={`Reporting objective for ${account.name}`} value={selection[account.external_id]?.reporting_objective || ''} onChange={event => updateSelection(account.external_id, { reporting_objective: event.target.value })}><option value="">Inherit client objective</option><option value="lead_gen">Lead generation</option><option value="ecommerce">Ecommerce</option><option value="both">Lead + ecommerce</option><option value="app_installs">App installs</option></select>
+              <select disabled={!hasClients || connection.scope === 'client' || account.temporary} aria-label={`Client for ${account.name}`} value={selection[account.external_id]?.client_id || ''} onChange={event => updateSelection(account.external_id, { client_id: event.target.value })}><option value="">Choose client</option>{assignableClients.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
+              <select disabled={account.temporary} aria-label={`Reporting objective for ${account.name}`} value={selection[account.external_id]?.reporting_objective || ''} onChange={event => updateSelection(account.external_id, { reporting_objective: event.target.value })}><option value="">Default objective</option><option value="lead_gen">Lead generation</option><option value="ecommerce">Ecommerce</option><option value="both">Lead + ecommerce</option><option value="app_installs">App installs</option></select>
+              {connection.scope === 'agency' && !account.assigned_account_id && account.selectable && <button type="button" className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({ connection, account, action: 'add' })}>Add as temporary audit account</button>}
+              {account.temporary && <small>Temporary audit account</small>}
             </label>
           )}</div>
         </div>}
       </section>
     })}</div>
+    {user?.role === 'admin' && <section className="connection-list"><header><h2>Temporary audit accounts</h2><p>Available through the SharkAds MCP until you remove them.</p></header>
+      {temporaryAccounts.isError && <p role="alert">Could not load temporary accounts.</p>}
+      {(temporaryAccounts.data || []).map(account => <article key={account.id} className="connection-row"><div><strong>{account.name}</strong><small> {account.platform} · {account.external_id} · MCP ID {account.id}</small><p>{account.windows?.filter(window => window.status === 'complete').length || 0} of {account.windows?.length || 0} collection windows complete {account.windows?.some(window => window.status === 'failed') && '· Some collection failed'}</p></div><div className="connection-row-actions"><button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'refresh'})}>Refresh 60 days</button><button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'history'})}>Load 12 months</button><button className="connection-remove" aria-label={`Remove ${account.name}`} onClick={() => setPendingTemporaryDelete(account)}><Trash2 size={14}/></button></div></article>)}
+      {!temporaryAccounts.isLoading && !temporaryAccounts.data?.length && <p>No temporary audit accounts. Discover an agency connection to add one.</p>}</section>}
+    <ConfirmDialog open={Boolean(pendingTemporaryDelete)} title={`Remove ${pendingTemporaryDelete?.name || 'temporary account'}?`} description="This permanently deletes its stored SharkAds performance and creative audit data and revokes MCP access." confirmLabel="Remove temporary account" busy={temporaryAction.isPending} onClose={() => setPendingTemporaryDelete(null)} onConfirm={() => temporaryAction.mutate({ account: pendingTemporaryDelete, action: 'remove' })}/>
     <ConfirmDialog open={Boolean(pendingDelete)} title={`Remove ${pendingDelete?.name || 'connection'}?`} description={`This permanently removes the connection${pendingDelete?.ad_accounts_count ? `, its ${pendingDelete.ad_accounts_count} assigned account${pendingDelete.ad_accounts_count === 1 ? '' : 's'}, and their collected operational data` : ''}. It does not delete anything from ${pendingDelete?.platform === 'meta' ? 'Meta Ads' : 'Google Ads'}.`} confirmLabel="Remove connection" busy={remove.isPending} onClose={() => setPendingDelete(null)} onConfirm={() => remove.mutate(pendingDelete)}/>
   </Page>
 }

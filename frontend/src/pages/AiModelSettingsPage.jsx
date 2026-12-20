@@ -20,7 +20,8 @@ const emptyForm = {
 const capabilityLabels = {
   text: 'Text',
   vision: 'Images',
-  audio: 'Audio / video',
+  audio: 'Audio',
+  video: 'Full video',
   structured_json: 'Structured JSON',
 }
 
