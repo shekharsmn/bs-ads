@@ -15,6 +15,13 @@ final class TemporaryAuditAccounts
             $account = AdAccount::where('temporary', true)->where('status', 'active')->lockForUpdate()->findOrFail($account->id);
             $end = CarbonImmutable::now($account->timezone)->subDay()->startOfDay();
             $start = $end->subDays($days - 1);
+            DB::table('temporary_audit_windows')->where('ad_account_id', $account->id)
+                ->where('status', 'running')->where('updated_at', '<', now()->subMinutes(20))
+                ->update(['status' => 'failed', 'updated_at' => now()]);
+            // Replace failed historical windows with smaller bounded requests.
+            DB::table('temporary_audit_windows')->where('ad_account_id', $account->id)
+                ->where('status', 'failed')->where('start_date', '>=', $start->toDateString())
+                ->where('end_date', '<=', $end->toDateString())->delete();
             $windows = DB::table('temporary_audit_windows')->where('ad_account_id', $account->id)->get();
             $covered = [];
             foreach ($windows as $window) {
@@ -33,7 +40,7 @@ final class TemporaryAuditAccounts
                     continue;
                 }
                 $first = $date;
-                while ($date->lt($end) && $first->diffInDays($date) < 29 && ! isset($covered[$date->addDay()->toDateString()])) $date = $date->addDay();
+                while ($date->lt($end) && $first->diffInDays($date) < 6 && ! isset($covered[$date->addDay()->toDateString()])) $date = $date->addDay();
                 $key = ['ad_account_id' => $account->id, 'start_date' => $first->toDateString(), 'end_date' => $date->toDateString()];
                 $existing = DB::table('temporary_audit_windows')->where($key)->first();
                 if ($existing) {

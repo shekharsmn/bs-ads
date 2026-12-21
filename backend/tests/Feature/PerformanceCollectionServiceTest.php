@@ -262,6 +262,25 @@ class PerformanceCollectionServiceTest extends TestCase
         $this->assertDatabaseHas('metric_snapshots', ['scope' => 'ad', 'leads' => 5]);
     }
 
+    public function test_temporary_meta_history_keeps_metrics_when_historical_creative_is_unavailable(): void
+    {
+        $account = $this->metaAccount('temporary-window');
+        $account->update(['client_id' => null, 'temporary' => true]);
+        Http::fake(function ($request) {
+            $level = $request->data()['level'] ?? null;
+            if (! $level) {
+                return Http::response(['error' => ['code' => 100]], 400);
+            }
+            $row = ['campaign_id' => 'c1', 'campaign_name' => 'Campaign', 'spend' => '100', 'impressions' => '1000', 'date_start' => '2026-10-20'];
+            if ($level !== 'campaign') $row += ['adset_id' => 'g1', 'adset_name' => 'Ad set'];
+            if ($level === 'ad') $row += ['ad_id' => 'a1', 'ad_name' => 'Ad'];
+            return Http::response(['data' => [$row]]);
+        });
+        app(PerformanceCollectionService::class)->collect($account, '2026-10-20', '2026-10-26');
+        $this->assertDatabaseHas('metric_snapshots', ['ad_account_id' => $account->id, 'scope' => 'ad', 'spend' => 100]);
+        Http::assertNotSent(fn ($request) => in_array(basename(parse_url($request->url(), PHP_URL_PATH)), ['ads', 'adsets'], true));
+    }
+
     public function test_meta_creative_normalizes_carousel_dynamic_assets_and_runtime_video(): void
     {
         $method = new \ReflectionMethod(PerformanceCollectionService::class, 'metaCreative');

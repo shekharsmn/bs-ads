@@ -44,7 +44,7 @@ class AlertEngine
                 'monthly_budget' => $account->monthly_budget,
                 'day_of_month' => $end->day,
                 'days_in_month' => $end->daysInMonth,
-                'freshness_hours' => $latest ? now()->diffInHours($latest) : INF,
+                'freshness_hours' => $latest ? now()->diffInHours($latest) : null,
                 'connection_error' => $account->connection->status->value === 'error',
             ]);
             $result = array_merge($result, [

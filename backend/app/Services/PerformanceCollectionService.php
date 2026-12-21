@@ -253,7 +253,7 @@ class PerformanceCollectionService
             'time_range' => json_encode(['since' => $start, 'until' => $end]),
             'fields' => 'campaign_id,campaign_name,objective,spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,date_start,date_stop',
             'use_unified_attribution_setting' => true,
-            'limit' => 500,
+            'limit' => $account->temporary ? 100 : 500,
         ]);
         $response->throw();
         $data = $response->json('data', []);
@@ -531,6 +531,12 @@ class PerformanceCollectionService
 
     private function metaHierarchy(AdAccount $account, string $start, string $end): array
     {
+        if ($account->temporary) {
+            return [
+                'ad_groups' => $this->metaHierarchyLevel($account, $start, $end, 'adset', []),
+                'ads' => $this->metaHierarchyLevel($account, $start, $end, 'ad', []),
+            ];
+        }
         $adGroups = $this->metaEntityMetadata($account, 'adsets');
         $ads = $this->metaEntityMetadata($account, 'ads');
 
@@ -548,7 +554,7 @@ class PerformanceCollectionService
         $response = Http::connectTimeout(10)->timeout(45)->get($url, [
             'access_token' => $credentials['access_token'], 'level' => $level, 'time_increment' => 1,
             'time_range' => json_encode(['since' => $start, 'until' => $end]), 'fields' => $fields,
-            'use_unified_attribution_setting' => true, 'limit' => 500,
+            'use_unified_attribution_setting' => true, 'limit' => $account->temporary ? 100 : 500,
         ]);
         $response->throw();
         $data = $response->json('data', []);
@@ -556,6 +562,10 @@ class PerformanceCollectionService
             $response = Http::connectTimeout(10)->timeout(45)->get($next);
             $response->throw();
             $data = array_merge($data, $response->json('data', []));
+        }
+        if ($account->temporary) {
+            $idField = $level === 'ad' ? 'ad_id' : 'adset_id';
+            $metadata = $this->metaTemporaryMetadata($account, $level, array_column($data, $idField));
         }
         $mappings = ConversionMapping::query()->where('client_id', $account->client_id)->where('platform', 'meta')->where('active', true)->get()->keyBy('external_action');
         $version = $this->mappingVersion($account);
@@ -628,6 +638,41 @@ class PerformanceCollectionService
         }
 
         return collect($rows)->filter(fn ($row) => filled($row['id'] ?? null))->keyBy(fn ($row) => (string) $row['id'])->all();
+    }
+
+    private function metaTemporaryMetadata(AdAccount $account, string $level, array $ids): array
+    {
+        $fields = $level === 'ad'
+            ? 'id,name,status,effective_status,adset_id,creative{id,name,object_type,thumbnail_url,image_url,instagram_permalink_url,effective_object_story_id,object_story_spec,asset_feed_spec,url_tags}'
+            : 'id,name,status,effective_status,optimization_goal';
+        $token = $account->connection->credentials['access_token'];
+        $metadata = [];
+        foreach (array_chunk(array_values(array_unique(array_filter($ids))), 20) as $chunk) {
+            $response = Http::withToken($token)->connectTimeout(10)->timeout(45)->get('https://graph.facebook.com/v24.0/', ['ids' => implode(',', $chunk), 'fields' => $fields]);
+            if (! $response->successful()) {
+                // Historical insights can outlive the corresponding accessible creative.
+                // Keep the performance rows and let the audit report unavailable media.
+                \Illuminate\Support\Facades\Log::warning('Temporary audit entity metadata unavailable', ['account_id' => $account->id, 'level' => $level, 'http_status' => $response->status(), 'provider_code' => $response->json('error.code')]);
+                continue;
+            }
+            foreach ($response->json() ?: [] as $row) {
+                if (is_array($row) && isset($row['id'])) $metadata[(string) $row['id']] = $row;
+            }
+        }
+        if ($level === 'ad') {
+            $videoIds = collect($metadata)->flatMap(fn (array $row) => $this->metaVideoIds($row['creative'] ?? []))->unique()->values();
+            $sources = [];
+            foreach ($videoIds->chunk(20) as $chunk) {
+                $response = Http::withToken($token)->connectTimeout(10)->timeout(45)->get('https://graph.facebook.com/v24.0/', ['ids' => $chunk->implode(','), 'fields' => 'id,source,picture,permalink_url']);
+                if ($response->successful()) $sources += $response->json() ?: [];
+            }
+            foreach ($metadata as &$row) {
+                $row['creative']['_video_sources'] = $sources;
+            }
+            unset($row);
+        }
+
+        return $metadata;
     }
 
     private function googleCreative(array $ad, array $assets = []): array

@@ -64,9 +64,10 @@ class AlertRuleEvaluator
                 $reason = 'Month-to-date spend is outside the pacing threshold';
                 break;
             case AlertOperator::DataStale:
-                $observed = (float) ($context['freshness_hours'] ?? INF);
-                $breached = $threshold !== null && $observed > $threshold;
-                $reason = 'Metric data is stale';
+                $freshness = $context['freshness_hours'] ?? null;
+                $observed = $freshness !== null && is_finite((float) $freshness) ? (float) $freshness : null;
+                $breached = $threshold !== null && ($observed === null || $observed > $threshold);
+                $reason = $observed === null ? 'No metric data was recorded for the current period' : 'Metric data is stale';
                 break;
             case AlertOperator::ConnectionError:
                 $breached = (bool) ($context['connection_error'] ?? false);

@@ -34,6 +34,14 @@ class AlertRuleEvaluatorTest extends TestCase
         $this->assertNull(\App\Services\MetricCalculator::derived(['spend' => 10, 'clicks' => 0])['cpc']);
     }
 
+    public function test_missing_freshness_breaches_without_non_finite_value(): void
+    {
+        $result = (new AlertRuleEvaluator)->evaluate('data_stale', 3, [], [], ['freshness_hours' => null]);
+        $this->assertTrue($result['breached']);
+        $this->assertNull($result['observed']);
+        $this->assertJson(json_encode($result, JSON_THROW_ON_ERROR));
+    }
+
     public function test_evaluation_preserves_observed_and_baseline_spend(): void
     {
         $result = (new AlertRuleEvaluator)->evaluate(

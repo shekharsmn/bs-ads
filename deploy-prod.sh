@@ -241,7 +241,7 @@ if mode == 'deploy':
         definition.pop('container_name', None)
         definition.update({
             'image': 'bs-ads-php:' + tag,
-            'command': ['php','artisan','queue:work','--queue='+queues,'--timeout='+str(timeout),'--sleep=3','--tries=3','--memory=160','--max-time=3600'],
+            'command': (['php', '-d', 'memory_limit=256M'] if name == 'worker-collection' else ['php']) + ['artisan','queue:work','--queue='+queues,'--timeout='+str(timeout),'--sleep=3','--tries=3','--memory=160','--max-time=3600'],
             'stop_grace_period': str(grace) + 's',
         })
         services[name] = definition

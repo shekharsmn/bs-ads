@@ -7,6 +7,7 @@ use App\Services\PerformanceCollectionService;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class CollectTemporaryAuditWindowJob implements ShouldQueue
@@ -34,6 +35,16 @@ class CollectTemporaryAuditWindowJob implements ShouldQueue
             DB::table('temporary_audit_windows')->where('id', $this->windowId)->update(['status' => 'complete', 'updated_at' => now()]);
         } catch (Throwable $error) {
             $this->failed($error);
+            $context = ['account_id' => $account->id, 'platform' => $account->platform->value, 'window_id' => $this->windowId, 'start' => $window->start_date, 'end' => $window->end_date, 'exception' => class_basename($error)];
+            if ($error instanceof \Illuminate\Http\Client\RequestException) {
+                $context['http_status'] = $error->response->status();
+                $context['provider_code'] = $error->response->json('error.code');
+                $context['provider_subcode'] = $error->response->json('error.error_subcode');
+            } elseif ($error instanceof \Illuminate\Database\QueryException) {
+                $context['sqlstate'] = $error->errorInfo[0] ?? null;
+                $context['database_code'] = $error->errorInfo[1] ?? null;
+            }
+            Log::warning('Temporary audit collection failed', $context);
             // Provider errors can contain credentials. Fail with a generic message.
             throw new \RuntimeException('Temporary audit collection failed.');
         }

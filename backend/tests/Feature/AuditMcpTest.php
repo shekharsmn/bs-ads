@@ -93,7 +93,7 @@ class AuditMcpTest extends TestCase
         \Illuminate\Support\Facades\Cache::put('temporary-audit-discovery:'.$admin->id.':'.$connection->id, [['external_id' => 'act_1234', 'name' => 'Prospect', 'currency' => 'INR', 'timezone' => 'Asia/Kolkata', 'selectable' => true]], 600);
         $this->actingAs($admin);
         $accountId = $this->postJson('/api/connections/'.$connection->id.'/temporary-accounts', ['external_id' => 'act_1234'])->assertCreated()->assertJsonPath('account.temporary', true)->json('account.id');
-        $this->assertDatabaseCount('temporary_audit_windows', 2);
+        $this->assertDatabaseCount('temporary_audit_windows', 9);
         $account = AdAccount::findOrFail($accountId);
         $this->assertNull($account->client_id);
         $this->snapshot($account, '2026-12-01', 100, 10, 1);

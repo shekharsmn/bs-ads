@@ -68,6 +68,16 @@ class AlertEngineTest extends TestCase
         $this->assertNotNull($incident->baseline_period_end);
     }
 
+    public function test_missing_metrics_can_create_stale_alert_without_infinite_value(): void
+    {
+        $client = Client::create(['name' => 'Acme', 'slug' => 'acme-stale']);
+        $connection = PlatformConnection::create(['platform' => 'meta', 'name' => 'Meta', 'scope' => 'agency', 'credentials' => ['access_token' => 'x'], 'status' => 'healthy']);
+        $account = AdAccount::create(['client_id' => $client->id, 'platform_connection_id' => $connection->id, 'platform' => 'meta', 'external_id' => '2', 'name' => 'Meta Ads', 'currency' => 'INR', 'timezone' => 'Asia/Kolkata']);
+        AlertRule::create(['client_id' => $client->id, 'name' => 'Data is stale', 'metric' => 'spend', 'operator' => 'data_stale', 'threshold' => 3, 'severity' => 'critical', 'window_days' => 1]);
+        app(AlertEngine::class)->evaluateAccount($account->fresh(['connection']));
+        $this->assertDatabaseHas('alert_incidents', ['ad_account_id' => $account->id, 'observed_value' => null, 'status' => 'open']);
+    }
+
     public function test_evaluation_uses_only_completed_local_days(): void
     {
         Carbon::setTestNow(Carbon::parse('2026-10-30 17:30:00', 'Asia/Kolkata'));
