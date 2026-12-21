@@ -5,16 +5,41 @@ namespace Tests\Feature;
 use App\Models\AdAccount;
 use App\Models\Client;
 use App\Models\PlatformConnection;
+use App\Models\User;
 use App\Services\MetaCollectionCoverage;
 use App\Services\MetaCollectionPlanner;
+use App\Services\OperationsReadinessService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Queue;
 use Tests\TestCase;
 
 class MetaWindowCollectionTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_new_windowed_temporary_account_is_listed_with_readiness_and_collection_stats(): void
+    {
+        config(['meta_collection.enabled' => true, 'meta_collection.pilot_accounts' => []]);
+        Queue::fake();
+        $admin = User::factory()->create(['role' => 'admin']);
+        $connection = PlatformConnection::create(['platform' => 'meta', 'scope' => 'agency', 'name' => 'Agency', 'credentials' => ['access_token' => 'test-token'], 'status' => 'healthy']);
+        Cache::put('temporary-audit-discovery:'.$admin->id.':'.$connection->id, [['external_id' => 'act_1234', 'name' => 'Prospect', 'currency' => 'INR', 'timezone' => 'Asia/Kolkata', 'selectable' => true]], 600);
+
+        $accountId = $this->actingAs($admin)->postJson('/api/connections/'.$connection->id.'/temporary-accounts', ['external_id' => 'act_1234'])->assertCreated()->json('account.id');
+
+        $response = $this->getJson('/api/temporary-audit-accounts')->assertOk()
+            ->assertJsonPath('0.id', $accountId)
+            ->assertJsonPath('0.name', 'Prospect')
+            ->assertJsonPath('0.audit_readiness.quick.ready', false)
+            ->assertJsonPath('0.audit_readiness.comprehensive.ready', false);
+        $this->assertSame(0, (int) $response->json('0.audit_readiness.collection_stats.rows'));
+
+        $operations = app(OperationsReadinessService::class)->inspect();
+        $this->assertEquals(0, $operations['checks']['meta_collection']['recent']->rows);
+    }
 
     public function test_scope_windows_publish_verified_empty_and_native_metrics_without_overlaps(): void
     {
