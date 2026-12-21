@@ -266,7 +266,10 @@ class ConnectionController extends Controller
     {
         abort_unless($request->user()->isAdmin(), 403);
 
-        return AdAccount::where('temporary', true)->orderBy('name')->get()->map(fn ($account) => $account->toArray() + ['windows' => TemporaryAuditAccounts::windows($account->id), 'audit_readiness' => \App\Services\MetaCollectionPlanner::enabled($account) ? app(\App\Services\MetaCollectionCoverage::class)->readiness($account) : null]);
+        return AdAccount::where('temporary', true)->orderBy('name')->get()->map(function ($account) {
+            $windows = TemporaryAuditAccounts::windows($account->id);
+            return $account->toArray() + ['windows' => $windows, 'audit_readiness' => TemporaryAuditAccounts::readiness($account, $windows)];
+        });
     }
 
     public function addTemporaryAccount(Request $request, PlatformConnection $connection, TemporaryAuditAccounts $temporary)
@@ -299,9 +302,22 @@ class ConnectionController extends Controller
     public function temporaryHistory(Request $request, AdAccount $account, TemporaryAuditAccounts $temporary)
     {
         abort_unless($request->user()->isAdmin() && $account->temporary, 403);
-        $data = $request->validate(['days' => 'required|integer|min:1|max:366', 'refresh' => 'sometimes|boolean']);
+        $data = $request->validate(['days' => 'required|integer|min:1|max:366', 'refresh' => 'sometimes|boolean', 'tiered' => 'sometimes|boolean']);
 
-        return $temporary->history($account, (int) $data['days'], (bool) ($data['refresh'] ?? false));
+        return $temporary->history($account, (int) $data['days'], (bool) ($data['refresh'] ?? false), (bool) ($data['tiered'] ?? false));
+    }
+
+    public function temporaryData(Request $request, AdAccount $account, \App\Services\AuditMcp\AuditEvidenceService $evidence)
+    {
+        abort_unless($request->user()->isAdmin() && $account->temporary, 403);
+        $data = $request->validate(['days' => 'required|integer|min:1|max:365', 'level' => 'required|in:account,campaign,ad_group,ad', 'cursor' => 'sometimes|integer|min:0']);
+        $end = \Carbon\CarbonImmutable::now($account->timezone)->subDay();
+        $input = ['scope' => 'account', 'scope_id' => $account->id, 'start' => $end->subDays($data['days'] - 1)->toDateString(), 'end' => $end->toDateString(), 'cursor' => $data['cursor'] ?? 0, 'limit' => 25];
+        if ($data['level'] === 'account') {
+            $result = $evidence->read($request->user(), 'get_audit_overview', $input);
+            return ['period' => $result['period'], 'coverage' => $result['coverage'], 'rows' => [['entity' => ['name' => $account->name], 'currency' => $account->currency, 'metrics' => $result['accounts'][0]['current']]], 'next_cursor' => null];
+        }
+        return $evidence->read($request->user(), 'get_entity_performance', $input + ['level' => $data['level']]);
     }
 
     public function removeTemporaryAccount(Request $request, AdAccount $account)

@@ -37,7 +37,9 @@ final class MetaWindowCollector
             foreach ($page['rows'] as $row) {
                 $date = $row['date_start'] ?? '';
                 $id = $this->entityId($scope, $row);
-                if (! $id || $date < $window->start_date || $date > $window->end_date || ($row['date_stop'] ?? $date) !== $date) throw new MetaCollectionException('invalid_insight_row');
+                if (! $id) throw new MetaCollectionException('insight_missing_entity_id');
+                if (! $date || $date < $window->start_date || $date > $window->end_date) throw new MetaCollectionException('insight_date_outside_window');
+                if (($row['date_stop'] ?? $date) !== $date) throw new MetaCollectionException('insight_non_daily_interval');
                 if ($scope !== 'account' && empty($row['campaign_id'])) throw new MetaCollectionException('missing_campaign_id');
                 if (in_array($scope, ['ad_group', 'ad', 'video'], true) && empty($row['adset_id'])) throw new MetaCollectionException('missing_ad_set_id');
                 if (isset($metadata[$id])) {

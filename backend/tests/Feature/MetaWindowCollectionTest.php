@@ -36,9 +36,24 @@ class MetaWindowCollectionTest extends TestCase
             ->assertJsonPath('0.audit_readiness.quick.ready', false)
             ->assertJsonPath('0.audit_readiness.comprehensive.ready', false);
         $this->assertSame(0, (int) $response->json('0.audit_readiness.collection_stats.rows'));
+        $this->getJson('/api/temporary-audit-accounts/'.$accountId.'/data?days=30&level=account')->assertOk()
+            ->assertJsonPath('coverage.0.verified_days', 0)->assertJsonPath('rows.0.metrics', null);
+        $this->getJson('/api/temporary-audit-accounts/'.$accountId.'/data?days=30&level=campaign')->assertOk()
+            ->assertJsonPath('coverage.0.verified_days', 0)->assertJsonCount(0, 'rows');
 
         $operations = app(OperationsReadinessService::class)->inspect();
         $this->assertEquals(0, $operations['checks']['meta_collection']['recent']->rows);
+    }
+
+    public function test_meta_pagination_preserves_provider_cursor_and_date_range(): void
+    {
+        $account = $this->account();
+        $date = now($account->timezone)->subDay()->toDateString();
+        $next = 'https://graph.facebook.com/v24.0/act_123/insights?after=cursor&time_increment=1&since='.$date;
+        Http::fakeSequence()->push(['data' => [], 'paging' => ['next' => $next]])->push(['data' => []]);
+        $pages = iterator_to_array(app(\App\Services\MetaInsightsGateway::class)->pages($account, 'ad', $date, $date));
+        $this->assertCount(2, $pages);
+        Http::assertSent(fn ($request) => $request->url() === $next);
     }
 
     public function test_scope_windows_publish_verified_empty_and_native_metrics_without_overlaps(): void

@@ -49,6 +49,9 @@ class CollectTemporaryAuditWindowJob implements ShouldQueue
             } elseif ($error instanceof \Illuminate\Database\QueryException) {
                 $context['sqlstate'] = $error->errorInfo[0] ?? null;
                 $context['database_code'] = $error->errorInfo[1] ?? null;
+            } elseif ($error instanceof \Google\ApiCore\ApiException) {
+                $context['provider_status'] = $error->getStatus();
+                $context['provider_code'] = $error->getCode();
             }
             Log::warning('Temporary audit collection failed', $context);
             // Provider errors can contain credentials. Fail with a generic message.

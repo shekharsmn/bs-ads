@@ -7,6 +7,7 @@ import ConfirmDialog from '../components/ui/ConfirmDialog'
 import { AsyncStateNotice } from '../components/ui/AsyncState'
 import ScopeFilterBar from '../components/ScopeFilterBar'
 import AuditReadinessPanel from '../components/AuditReadinessPanel'
+import TemporaryAccountDataPanel from '../components/TemporaryAccountDataPanel'
 import { useAuth } from '../context/AuthContext'
 import { buildAccountAssignmentPayload, hasCompleteAccountAssignments } from '../lib/accountAssignments'
 import { groupAnalyticsConnections, hasAnalyticsConnection } from '../lib/analyticsConnections'
@@ -40,6 +41,7 @@ export default function ConnectionsPage() {
   const [busyConnectionId, setBusyConnectionId] = useState(null)
   const [pendingDelete, setPendingDelete] = useState(null)
   const [pendingTemporaryDelete, setPendingTemporaryDelete] = useState(null)
+  const [expandedTemporary, setExpandedTemporary] = useState({})
   const [editingConnection, setEditingConnection] = useState(null)
   const [editMode, setEditMode] = useState('edit')
   const [editForm, setEditForm] = useState({ name: '', scope: 'agency', client_id: '', access_token: '', app_id: '', app_secret: '' })
@@ -58,7 +60,7 @@ export default function ConnectionsPage() {
     mutationFn: ({ connection, account, action }) => action === 'add'
       ? api.addTemporaryAuditAccount(connection.id, { external_id: account.external_id, reporting_objective: selection[account.external_id]?.reporting_objective || 'lead_gen' })
       : action === 'remove' ? api.removeTemporaryAuditAccount(account.id)
-        : api.loadTemporaryAuditHistory(account.id, action === 'refresh' ? 60 : 365, action === 'refresh'),
+        : api.loadTemporaryAuditHistory(account.id, action === 'history' ? 365 : 60, action === 'refresh', account.platform === 'meta' && action !== 'refresh'),
     onSuccess: async (_, { connection, account, action }) => {
       setPendingTemporaryDelete(null)
       await qc.invalidateQueries({ queryKey: ['temporary-audit-accounts'] })
@@ -443,7 +445,22 @@ export default function ConnectionsPage() {
     })}</div>
     {user?.role === 'admin' && <section className="connection-list"><header><h2>Temporary audit accounts</h2><p>Available through the SharkAds MCP until you remove them.</p></header>
       {temporaryAccounts.isError && <p role="alert">Could not load temporary accounts. <button className="connection-manage" onClick={() => temporaryAccounts.refetch()}>Retry</button></p>}
-      {(temporaryAccounts.data || []).map(account => <article key={account.id} className="connection-row"><div><strong>{account.name}</strong><small> {account.platform} · {account.external_id} · MCP ID {account.id}</small><p>{account.windows?.filter(window => window.status === 'complete').length || 0} of {account.windows?.length || 0} collection windows complete {account.windows?.some(window => window.status === 'failed') && '· Some collection failed'}</p><AuditReadinessPanel readiness={account.audit_readiness} compact/></div><div className="connection-row-actions"><button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'refresh'})}>Refresh 60 days</button><button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'history'})}>Load 12 months</button><button className="connection-remove" aria-label={`Remove ${account.name}`} onClick={() => setPendingTemporaryDelete(account)}><Trash2 size={14}/></button></div></article>)}
+      {(temporaryAccounts.data || []).map(account => <article key={account.id} className="temporary-account-card">
+        <div className="connection-row">
+          <div><strong>{account.name}</strong><small> {account.platform} · {account.external_id} · MCP ID {account.id}</small>
+            <p>{account.windows?.filter(window => window.status === 'complete').length || 0} of {account.windows?.length || 0} collection windows complete {account.windows?.some(window => window.status === 'failed') && '· Some collection failed'}</p>
+            <AuditReadinessPanel readiness={account.audit_readiness} compact/>
+          </div>
+          <div className="connection-row-actions temporary-account-actions">
+            <button className="connection-manage" aria-expanded={!!expandedTemporary[account.id]} onClick={() => setExpandedTemporary(current => ({...current, [account.id]: !current[account.id]}))}>{expandedTemporary[account.id] ? 'Hide data & readiness' : 'View data & readiness'}</button>
+            <button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'retry'})}>Collect missing 60 days</button>
+            <button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'refresh'})}>Refresh 60 days</button>
+            <button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'history'})}>{account.platform === 'meta' ? 'Optimize tiered history' : 'Load 12 months'}</button>
+            <button className="connection-remove" aria-label={`Remove ${account.name}`} onClick={() => setPendingTemporaryDelete(account)}><Trash2 size={14}/></button>
+          </div>
+        </div>
+        {expandedTemporary[account.id] && <TemporaryAccountDataPanel account={account}/>}
+      </article>)}
       {!temporaryAccounts.isLoading && !temporaryAccounts.isError && !temporaryAccounts.data?.length && <p>No temporary audit accounts. Discover an agency connection to add one.</p>}</section>}
     <ConfirmDialog open={Boolean(pendingTemporaryDelete)} title={`Remove ${pendingTemporaryDelete?.name || 'temporary account'}?`} description="This permanently deletes its stored SharkAds performance and creative audit data and revokes MCP access." confirmLabel="Remove temporary account" busy={temporaryAction.isPending} onClose={() => setPendingTemporaryDelete(null)} onConfirm={() => temporaryAction.mutate({ account: pendingTemporaryDelete, action: 'remove' })}/>
     <ConfirmDialog open={Boolean(pendingDelete)} title={`Remove ${pendingDelete?.name || 'connection'}?`} description={`This permanently removes the connection${pendingDelete?.ad_accounts_count ? `, its ${pendingDelete.ad_accounts_count} assigned account${pendingDelete.ad_accounts_count === 1 ? '' : 's'}, and their collected operational data` : ''}. It does not delete anything from ${pendingDelete?.platform === 'meta' ? 'Meta Ads' : 'Google Ads'}.`} confirmLabel="Remove connection" busy={remove.isPending} onClose={() => setPendingDelete(null)} onConfirm={() => remove.mutate(pendingDelete)}/>

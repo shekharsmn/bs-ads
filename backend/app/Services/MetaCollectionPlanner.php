@@ -24,9 +24,9 @@ final class MetaCollectionPlanner
         return (int) (ConversionMapping::where('client_id', $account->client_id)->where('platform', 'meta')->max('version') ?? 1);
     }
 
-    public function plan(AdAccount $account, ?string $start = null, ?string $end = null, bool $refresh = false): int
+    public function plan(AdAccount $account, ?string $start = null, ?string $end = null, bool $refresh = false, bool $tiered = false): int
     {
-        return DB::transaction(function () use ($account, $start, $end, $refresh) {
+        return DB::transaction(function () use ($account, $start, $end, $refresh, $tiered) {
             $account = AdAccount::query()->where('status', 'active')->where(fn ($q) => $q->where('temporary', true)->orWhereHas('client', fn ($client) => $client->where('active', true)))->lockForUpdate()->find($account->id);
             if (! $account) return 0;
             $today = CarbonImmutable::now($account->timezone)->startOfDay();
@@ -39,8 +39,16 @@ final class MetaCollectionPlanner
             $count = 0;
             foreach (config('meta_collection.history') as $scope => $days) {
                 $first = $start ? CarbonImmutable::parse($start, $account->timezone) : $anchor->subDays($days - 1);
+                if ($tiered) $first = $first->max($anchor->subDays($days - 1));
                 if ($first->gt($last)) continue;
                 $range = [$first->toDateString(), $last->toDateString()];
+                if ($tiered && $account->temporary) {
+                    // Supersede unstarted out-of-policy history and retry failed in-policy windows.
+                    DB::table('meta_collection_windows')->where('ad_account_id', $account->id)->where('scope', $scope)
+                        ->where(fn ($q) => $q->whereIn('state', ['pending', 'retry', 'blocked'])->where('end_date', '<', $anchor->subDays($days - 1)->toDateString())
+                            ->orWhere(fn ($q) => $q->where('state', 'blocked')->where('start_date', '>=', $range[0])->where('end_date', '<=', $range[1])))
+                        ->update(['state' => 'split', 'error_code' => null, 'updated_at' => now()]);
+                }
                 $retainUntil = $start !== null ? now()->addDays(max(1, (int) config('meta_collection.on_demand_retention_days'))) : null;
                 if ($retainUntil) DB::table('meta_collection_coverage')->where('ad_account_id', $account->id)->where('scope', $scope)->whereBetween('metric_date', $range)->where(fn ($q) => $q->whereNull('retain_until')->orWhere('retain_until', '<', $retainUntil))->update(['retain_until' => $retainUntil]);
                 if ($retainUntil) DB::table('meta_collection_windows')->where('ad_account_id', $account->id)->where('scope', $scope)->where('start_date', '<=', $range[1])->where('end_date', '>=', $range[0])->whereIn('state', ['pending', 'queued', 'running', 'retry'])->where(fn ($q) => $q->whereNull('retain_until')->orWhere('retain_until', '<', $retainUntil))->update(['retain_until' => $retainUntil]);

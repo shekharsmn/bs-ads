@@ -9,12 +9,12 @@ use Illuminate\Support\Facades\DB;
 
 final class TemporaryAuditAccounts
 {
-    public function history(AdAccount $account, int $days, bool $refresh = false): array
+    public function history(AdAccount $account, int $days, bool $refresh = false, bool $tiered = false): array
     {
         if (\App\Services\MetaCollectionPlanner::enabled($account)) {
             $end = CarbonImmutable::now($account->timezone)->subDay();
             $planner = app(\App\Services\MetaCollectionPlanner::class);
-            $count = $planner->plan($account, $end->subDays($days - 1)->toDateString(), $end->toDateString(), $refresh);
+            $count = $planner->plan($account, $end->subDays($days - 1)->toDateString(), $end->toDateString(), $refresh, $tiered);
             $planner->dispatchReady($account->id);
             return ['queued_windows' => $count, 'windows' => self::windows($account->id)];
         }
@@ -61,7 +61,7 @@ final class TemporaryAuditAccounts
 
             return $ids;
         });
-        foreach ($ids as $id) {
+        foreach (array_reverse($ids) as $id) {
             try {
                 CollectTemporaryAuditWindowJob::dispatch($id);
             } catch (\Throwable) {
@@ -82,5 +82,32 @@ final class TemporaryAuditAccounts
             })->all();
         }
         return DB::table('temporary_audit_windows')->where('ad_account_id', $accountId)->orderBy('start_date')->get(['start_date', 'end_date', 'status', 'updated_at'])->all();
+    }
+
+    public static function readiness(AdAccount $account, array $windows): array
+    {
+        if (\App\Services\MetaCollectionPlanner::enabled($account)) return app(\App\Services\MetaCollectionCoverage::class)->readiness($account);
+
+        $covered = [];
+        foreach ($windows as $window) {
+            if ($window->status !== 'complete') continue;
+            for ($date = CarbonImmutable::parse($window->start_date); $date->lte(CarbonImmutable::parse($window->end_date)); $date = $date->addDay()) {
+                $covered[$date->toDateString()] = true;
+            }
+        }
+        $end = CarbonImmutable::now($account->timezone)->subDay();
+        $reports = [];
+        foreach (['quick' => 30, 'comprehensive' => 60, 'historical' => 365] as $report => $days) {
+            $verified = 0;
+            $missing = [];
+            for ($date = $end->subDays($days - 1); $date->lte($end); $date = $date->addDay()) {
+                if (isset($covered[$date->toDateString()])) { $verified++; continue; }
+                $last = array_key_last($missing);
+                if ($last !== null && $missing[$last]['end'] === $date->subDay()->toDateString()) $missing[$last]['end'] = $date->toDateString();
+                else $missing[] = ['start' => $date->toDateString(), 'end' => $date->toDateString()];
+            }
+            $reports[$report] = ['ready' => $verified === $days, 'coverage' => ['account' => ['verified_days' => $verified, 'requested_days' => $days, 'missing_ranges' => $missing]]];
+        }
+        return $reports + ['deep_creative' => ['status' => 'on_demand'], 'windows' => collect($windows)->countBy('status')];
     }
 }

@@ -1315,6 +1315,16 @@ body {
 .performance-ad-row .creative-verdict-badge{margin-top:5px;padding:3px 6px;font-size:7px}
 .performance-target-control{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;margin:14px 0;padding:16px 18px;border:1px solid #dbe3ee;border-radius:12px;background:#f8fafc}
 .audit-readiness-panel{margin:14px 0;padding:16px 18px;border:1px solid #dbe3ee;border-radius:12px;background:#f8fafc}
+.temporary-account-card{border-bottom:1px solid #dbe3ee;padding-bottom:12px;margin-bottom:12px}
+.temporary-account-actions{flex-wrap:wrap;justify-content:flex-end}
+.temporary-account-data{padding:12px 0}
+.temporary-data-filters{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:12px 0}
+.temporary-data-filters label{display:flex;gap:8px;align-items:center;font-size:13px;color:#475569}
+.temporary-data-filters select{border:1px solid #dbe3ee;border-radius:6px;padding:7px;background:white}
+.temporary-data-table{overflow-x:auto}
+.temporary-data-table table{width:100%;border-collapse:collapse;font-size:12px;white-space:nowrap}
+.temporary-data-table th,.temporary-data-table td{padding:10px;border-bottom:1px solid #dbe3ee;text-align:right}
+.temporary-data-table th:first-child,.temporary-data-table td:first-child{text-align:left;white-space:normal;min-width:180px}
 .audit-readiness-statuses,.audit-readiness-coverages{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:12px 0}
 .audit-readiness-statuses>div,.audit-readiness-coverages>div{min-width:0;padding:10px;border:1px solid #dbe3ee;border-radius:8px;background:#fff}
 .audit-readiness-statuses span,.audit-readiness-statuses strong{display:block;font-size:12px}.audit-readiness-statuses strong{margin-top:5px;color:#9a6700}.audit-readiness-statuses strong.is-ready{color:#137333}

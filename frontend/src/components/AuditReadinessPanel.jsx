@@ -5,7 +5,7 @@ export default function AuditReadinessPanel({ readiness, compact = false, policy
   const statuses = [
     ['Quick audit', readiness.quick?.ready],
     ['60-day audit', readiness.comprehensive?.ready],
-    ['Deep creative audit', false, readiness.deep_creative?.quantitative_ready ? 'Media analysis on demand' : null],
+    ['Deep creative audit', false, readiness.deep_creative?.quantitative_ready || readiness.deep_creative?.status === 'on_demand' ? 'Media analysis on demand' : null],
     ['Historical analysis', readiness.historical?.ready],
   ]
   const collecting = ['pending', 'queued', 'running', 'retry'].some(state => Number(readiness.windows?.[state] || 0) > 0)

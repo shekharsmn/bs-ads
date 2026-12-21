@@ -24,7 +24,7 @@ final class MetaInsightsGateway
                 throw new MetaCollectionException('async_report_pending', true, false, 30);
             }
             $url = self::BASE.$reportId.'/insights';
-            $params = ['limit' => $account->temporary ? 100 : 500];
+            $params = ['limit' => 500];
         }
         $seen = [];
         do {
@@ -62,7 +62,7 @@ final class MetaInsightsGateway
             : $entityFields.'spend,impressions,reach,clicks,inline_link_clicks,actions,action_values,date_start,date_stop';
         $external = str_starts_with($account->external_id, 'act_') ? $account->external_id : 'act_'.$account->external_id;
         $url = self::BASE.$external.'/insights';
-        $params = ['level' => $level, 'fields' => $fields, 'time_increment' => 1, 'time_range' => json_encode(['since' => $start, 'until' => $end]), 'use_unified_attribution_setting' => true, 'limit' => $account->temporary ? 100 : 500];
+        $params = ['level' => $level, 'fields' => $fields, 'time_increment' => 1, 'time_range' => json_encode(['since' => $start, 'until' => $end]), 'use_unified_attribution_setting' => true, 'limit' => 500];
         return [$url, $params];
     }
 
@@ -96,7 +96,7 @@ final class MetaInsightsGateway
         $started = microtime(true);
         try {
             $client = Http::withToken($account->connection->credentials['access_token'])->connectTimeout(10)->timeout(45);
-            $response = $method === 'POST' ? $client->asForm()->post($url, $params) : $client->get($url, $params);
+            $response = $method === 'POST' ? $client->asForm()->post($url, $params) : ($params ? $client->get($url, $params) : $client->get($url));
         } catch (ConnectionException) {
             throw new MetaCollectionException('provider_connection', true, true);
         }
