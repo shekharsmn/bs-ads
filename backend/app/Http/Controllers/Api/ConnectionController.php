@@ -212,8 +212,18 @@ class ConnectionController extends Controller
             'target_costs.leads' => ['nullable', 'numeric', 'min:0.01'],
             'target_costs.purchases' => ['nullable', 'numeric', 'min:0.01'],
             'target_costs.installs' => ['nullable', 'numeric', 'min:0.01'],
+            'meta_collection_policy' => ['sometimes', 'nullable', 'array:daily_refresh_days,weekly_refresh_days,creative_monthly_budget'],
+            'meta_collection_policy.daily_refresh_days' => ['sometimes', 'integer', 'min:1', 'max:28'],
+            'meta_collection_policy.weekly_refresh_days' => ['sometimes', 'integer', 'min:7', 'max:90'],
+            'meta_collection_policy.creative_monthly_budget' => ['sometimes', 'numeric', 'min:0'],
         ]);
-        abort_if($data === [], 422, 'Provide a reporting objective or at least one target cost.');
+        abort_if($data === [], 422, 'Provide a reporting objective, target cost or collection policy.');
+        if (array_key_exists('meta_collection_policy', $data)) {
+            abort_unless($account->platform->value === 'meta', 422, 'Collection policy overrides apply to Meta accounts.');
+            $daily = $data['meta_collection_policy']['daily_refresh_days'] ?? config('meta_collection.daily_refresh_days');
+            $weekly = $data['meta_collection_policy']['weekly_refresh_days'] ?? config('meta_collection.weekly_refresh_days');
+            abort_if($weekly < $daily, 422, 'The weekly refresh range must include the daily refresh range.');
+        }
         if (array_key_exists('target_costs', $data)) {
             $data['target_costs'] = collect($data['target_costs'] ?? [])
                 ->filter(fn ($value) => $value !== null && $value !== '')
@@ -256,7 +266,7 @@ class ConnectionController extends Controller
     {
         abort_unless($request->user()->isAdmin(), 403);
 
-        return AdAccount::where('temporary', true)->orderBy('name')->get()->map(fn ($account) => $account->toArray() + ['windows' => TemporaryAuditAccounts::windows($account->id)]);
+        return AdAccount::where('temporary', true)->orderBy('name')->get()->map(fn ($account) => $account->toArray() + ['windows' => TemporaryAuditAccounts::windows($account->id), 'audit_readiness' => \App\Services\MetaCollectionPlanner::enabled($account) ? app(\App\Services\MetaCollectionCoverage::class)->readiness($account) : null]);
     }
 
     public function addTemporaryAccount(Request $request, PlatformConnection $connection, TemporaryAuditAccounts $temporary)

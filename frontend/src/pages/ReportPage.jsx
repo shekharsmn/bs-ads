@@ -38,6 +38,7 @@ function statusConfig(status) {
     WARN: { color: '#f59e0b', bg: '#fffbeb', label: 'WARN' },
     PASS: { color: '#10b981', bg: '#f0fdf4', label: 'PASS' },
     SKIP: { color: '#64748b', bg: '#f1f5f9', label: 'SKIP' },
+    DEFERRED: { color: '#64748b', bg: '#f1f5f9', label: 'Deferred' },
   }
   return map[status] || map.PASS
 }

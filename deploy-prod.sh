@@ -234,7 +234,7 @@ if mode == 'deploy':
     services['worker-shopify'] = worker
     for name, queues, timeout, grace in (
         ('worker-core', 'notifications,default', 350, 370),
-        ('worker-collection', 'collection', 350, 370),
+        ('worker-collection', 'collection,collection-history', 350, 370),
         ('worker-reports', 'reports', 350, 370),
     ):
         definition = dict(base['services']['worker-core']) if name != 'worker-core' else {}

@@ -31,6 +31,18 @@ class GeminiAuditProvider implements AdLibraryAuditAiProvider, UrlContextAuditPr
         );
     }
 
+    public function generateImageJson(string $model, string $system, string $prompt, array $schema, array $image, int $maxOutputTokens): AiResponse
+    {
+        return $this->generateImagesJson($model, $system, $prompt, $schema, [$image], $maxOutputTokens);
+    }
+
+    public function generateImagesJson(string $model, string $system, string $prompt, array $schema, array $images, int $maxOutputTokens): AiResponse
+    {
+        $parts = [['text' => $prompt]];
+        foreach ($images as $image) $parts[] = ['inlineData' => ['mimeType' => $image['mime'], 'data' => base64_encode($image['data'])]];
+        return $this->generate($model, $system, $parts, $schema, [], $maxOutputTokens);
+    }
+
     public function generateVideoJson(string $model, string $system, string $prompt, array $schema, ?array $video, ?string $youtubeUrl, int $maxSeconds, int $maxOutputTokens): AiResponse
     {
         $fileName = null;
@@ -107,7 +119,7 @@ class GeminiAuditProvider implements AdLibraryAuditAiProvider, UrlContextAuditPr
         }
         $text = data_get($body, 'candidates.0.content.parts.0.text', '');
 
-        return new AiResponse($this->decodeJson($text), (int) data_get($body, 'usageMetadata.promptTokenCount', 0), (int) data_get($body, 'usageMetadata.candidatesTokenCount', 0) + (int) data_get($body, 'usageMetadata.thoughtsTokenCount', 0));
+        return new AiResponse($this->decodeJson($text), (int) data_get($body, 'usageMetadata.promptTokenCount', 0), (int) data_get($body, 'usageMetadata.candidatesTokenCount', 0) + (int) data_get($body, 'usageMetadata.thoughtsTokenCount', 0), isset($body['modelVersion']) ? (string) $body['modelVersion'] : null);
     }
 
     private function geminiSchema(array $schema): array

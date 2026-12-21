@@ -68,7 +68,9 @@ class RunMetaAuditJob implements ShouldBeUnique, ShouldQueue
                 $account?->app_secret ?? ($operational->connection->credentials['app_secret'] ?? ''),
             );
             $fetcher->setPeriod($report->period ?? 'last_30d');
-            $data = $fetcher->fetchAll();
+            $pilotMode = $operational && \App\Services\MetaCollectionPlanner::enabled($operational) && config('meta_collection.legacy_snapshot_audit');
+            $data = $pilotMode ? app(\App\Services\LegacyMetaAuditEvidence::class)->fetch($operational, $fetcher, $report->period ?? 'last_30d') : null;
+            $data ??= $fetcher->fetchAll();
             if ($this->reportAbortIfCancelled($report)) {
                 $workflows->cancel($attempt);
 
@@ -99,6 +101,10 @@ class RunMetaAuditJob implements ShouldBeUnique, ShouldQueue
             $videos = $data['videos'] ?? [];
             $adInsightsMap = $data['adInsightsMap'] ?? [];
             $adResults = [];
+            $snapshotMode = $data['snapshot_normalized'] ?? false;
+            $shortlist = $snapshotMode ? collect($data['creative_shortlist'] ?? [])->keyBy('ad_id') : collect();
+            $shortlistByExternal = $snapshotMode ? \App\Models\Ad::whereIn('id', $shortlist->keys())->pluck('id', 'external_id') : collect();
+            $reportUser = $snapshotMode ? \App\Models\User::find($report->user_id) : null;
             $workflows->heartbeat($attempt, 'analyzing_creatives');
 
             foreach ($perAd as $i => $adData) {
@@ -106,7 +112,11 @@ class RunMetaAuditJob implements ShouldBeUnique, ShouldQueue
                     return;
                 }
                 $visual = null;
-                if ($gemini->isConfigured()) {
+                if ($snapshotMode && $reportUser && ($localId = $shortlistByExternal->get($adData['ad_id']))) {
+                    $indexes = collect($shortlist->get($localId)['media'] ?? [])->pluck('media_index')->all();
+                    $cached = app(\App\Services\AuditMcp\GeminiCreativeAudit::class)->cachedForAd($reportUser, $operational->id, $localId, $indexes);
+                    if ($cached) $visual = ['type' => str_contains($cached['source'] ?? '', 'video') ? 'video' : 'static', 'analysis_text' => json_encode($cached['findings'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), 'transcript' => null, 'has_frames' => false, 'error' => null];
+                } elseif (! $pilotMode && $gemini->isConfigured()) {
                     $ins = $adInsightsMap[$adData['ad_id']] ?? [];
                     $copy = $adData['copy'];
                     $format = $adData['format'];

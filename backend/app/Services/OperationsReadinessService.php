@@ -70,7 +70,14 @@ class OperationsReadinessService
             }
         }
 
-        return ['status' => $warnings === [] && $database['ok'] && $cache['ok'] ? 'ready' : 'warning', 'warnings' => $warnings, 'startup_warnings' => $startupWarnings, 'checks' => ['database' => $database, 'cache' => $cache, 'heartbeats' => $heartbeats, 'queues' => $queues, 'workers' => $workers], 'checked_at' => now()->toIso8601String()];
+        $checks = ['database' => $database, 'cache' => $cache, 'heartbeats' => $heartbeats, 'queues' => $queues, 'workers' => $workers];
+        if ($database['ok'] && config('meta_collection.enabled')) {
+            $checks['meta_collection'] = ['states' => DB::table('meta_collection_windows')->select('state')->selectRaw('COUNT(*) AS count')->groupBy('state')->pluck('count', 'state'), 'recent' => DB::table('meta_collection_windows')->where('created_at', '>=', now()->subDay())->selectRaw('SUM(page_count) AS pages, SUM(row_count) AS rows, SUM(response_bytes) AS response_bytes')->first()];
+            if (DB::connection()->getDriverName() === 'mysql') {
+                $checks['meta_collection']['storage'] = Cache::remember('operations:meta-collection-storage', 600, fn () => DB::table('information_schema.tables')->where('table_schema', DB::connection()->getDatabaseName())->whereIn('table_name', ['metric_snapshots', 'meta_video_metrics', 'meta_collection_windows', 'meta_collection_coverage', 'meta_collection_staging', 'mcp_creative_analysis_cache'])->get(['table_name', 'table_rows', 'data_length', 'index_length']));
+            }
+        }
+        return ['status' => $warnings === [] && $database['ok'] && $cache['ok'] ? 'ready' : 'warning', 'warnings' => $warnings, 'startup_warnings' => $startupWarnings, 'checks' => $checks, 'checked_at' => now()->toIso8601String()];
     }
 
     private function queueDepth(string $queue): ?array

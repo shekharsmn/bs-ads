@@ -25,6 +25,9 @@ Schedule::command('performance:heartbeat')
     ->onOneServer()
     ->withoutOverlapping(55);
 
+Schedule::call(fn () => app(\App\Services\MetaCollectionPlanner::class)->dispatchReady())
+    ->name('meta-collection-dispatch')->everyMinute()->onOneServer()->withoutOverlapping(2)->when(fn () => config('meta_collection.enabled'));
+
 Schedule::command('reports:dispatch-due')
     ->everyMinute()
     ->onOneServer()

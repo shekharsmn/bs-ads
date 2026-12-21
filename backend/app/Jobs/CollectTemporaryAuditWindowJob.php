@@ -28,6 +28,12 @@ class CollectTemporaryAuditWindowJob implements ShouldQueue
         $window = DB::table('temporary_audit_windows')->where('id', $this->windowId)->first();
         if (! $window) return;
         $account = AdAccount::where('temporary', true)->where('status', 'active')->find($window->ad_account_id);
+        if ($account && \App\Services\MetaCollectionPlanner::enabled($account)) {
+            $planner = app(\App\Services\MetaCollectionPlanner::class);
+            $planner->plan($account, substr($window->start_date, 0, 10), substr($window->end_date, 0, 10));
+            $planner->dispatchReady($account->id);
+            return;
+        }
         if (! $account || ! DB::table('temporary_audit_windows')->where('id', $this->windowId)->where('status', 'pending')->update(['status' => 'running', 'updated_at' => now()])) return;
 
         try {

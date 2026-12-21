@@ -157,7 +157,7 @@ class MetaCreativeService
         if ($imp > 500 && $ctr < 0.5 && $primary) {
             $suggestions[] = "CTR {$ctr}% is low. Test: 'Is your team still doing [pain] manually?' Opening: '" . substr($primary, 0, 80) . "...'";
         }
-        if ($spend > 100 && $leads == 0) {
+        if (! ($ins['snapshot_normalized'] ?? false) && $spend > 100 && $leads == 0) {
             $suggestions[] = "\${$spend} spent with 0 leads. Test: (1) new angle, (2) different CTA, (3) dedicated landing page.";
             $score -= 10;
         }
@@ -188,14 +188,14 @@ class MetaCreativeService
         if ($freq > 4.0) $flags[] = "Frequency {$freq} — severe creative fatigue, audience oversaturated";
         elseif ($freq > 2.5) $flags[] = "Frequency {$freq} — approaching fatigue, prepare new creative";
 
-        if ($spend > 20 && $leads == 0) $flags[] = "\${$spend} spent with 0 leads — not converting";
-        elseif ($leads > 0) {
+        if (! ($ins['snapshot_normalized'] ?? false) && $spend > 20 && $leads == 0) $flags[] = "\${$spend} spent with 0 leads — not converting";
+        elseif (! ($ins['snapshot_normalized'] ?? false) && $leads > 0) {
             $cpl = $spend / $leads;
             $ratings['cpl'] = '$' . number_format($cpl, 0);
             if ($cpl > 200) $flags[] = "CPL \${$cpl} is high for B2B Meta (benchmark \$80-\$150)";
         }
 
-        if (in_array($format, ['VIDEO', 'DYNAMIC_VIDEO'])) {
+        if (in_array($format, ['VIDEO', 'DYNAMIC_VIDEO']) && (! ($ins['snapshot_normalized'] ?? false) || isset($ins['video_thruplay_watched_actions']))) {
             $hookRate = $this->hookRate($ins);
             $thruplayRate = $this->thruplayRate($ins);
             $avgWatch = $this->avgWatchTime($ins);
@@ -239,7 +239,7 @@ class MetaCreativeService
             $creative = $adToCreative[$adId] ?? null;
 
             if (!$creative) {
-                $perAd[] = ['ad_id' => $adId, 'ad_name' => $adName, 'format' => 'UNKNOWN', 'spend' => (float)($ins['spend'] ?? 0), 'copy' => [], 'copy_analysis' => ['score' => 0, 'issues' => ['Creative data not available'], 'suggestions' => []], 'perf_ratings' => [], 'perf_flags' => [], 'video_info' => [], 'impressions' => 0, 'ctr' => 0, 'cpc' => 0, 'frequency' => 0, 'leads' => 0];
+                $perAd[] = ['ad_id' => $adId, 'ad_name' => $adName, 'format' => 'UNKNOWN', 'spend' => (float)($ins['spend'] ?? 0), 'copy' => [], 'copy_analysis' => ['score' => 0, 'issues' => ['Creative data not available'], 'suggestions' => []], 'perf_ratings' => [], 'perf_flags' => [], 'video_info' => [], 'impressions' => (float) ($ins['impressions'] ?? 0), 'ctr' => (float) ($ins['ctr'] ?? 0), 'cpc' => (float) ($ins['cpc'] ?? 0), 'frequency' => ($data['snapshot_normalized'] ?? false) ? null : (float) ($ins['frequency'] ?? 0), 'leads' => $this->totalLeads($ins)];
                 continue;
             }
 
@@ -257,7 +257,7 @@ class MetaCreativeService
             foreach ($copyAnalysis['issues'] as $issue) $issuesSummary[$issue] = ($issuesSummary[$issue] ?? 0) + 1;
 
             $videoMetrics = null;
-            if (in_array($format, ['VIDEO', 'DYNAMIC_VIDEO'])) {
+            if (in_array($format, ['VIDEO', 'DYNAMIC_VIDEO']) && ! ($data['snapshot_normalized'] ?? false)) {
                 $videoMetrics = [
                     'hook_rate' => $this->hookRate($ins),
                     'thruplay_rate' => $this->thruplayRate($ins),
@@ -274,7 +274,7 @@ class MetaCreativeService
                 'impressions' => (float)($ins['impressions'] ?? 0),
                 'ctr' => (float)($ins['ctr'] ?? 0),
                 'cpc' => (float)($ins['cpc'] ?? 0),
-                'frequency' => (float)($ins['frequency'] ?? 0),
+                'frequency' => ($data['snapshot_normalized'] ?? false) ? null : (float)($ins['frequency'] ?? 0),
                 'leads' => $leads,
                 'copy' => $copy,
                 'copy_analysis' => $copyAnalysis,

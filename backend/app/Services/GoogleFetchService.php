@@ -4,6 +4,7 @@ namespace App\Services;
 
 use Google\Ads\GoogleAds\Lib\V23\GoogleAdsClient;
 use Google\Ads\GoogleAds\V23\Services\GoogleAdsRow;
+use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsRequest;
 use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsStreamRequest;
 use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsStreamResponse;
 use Google\Protobuf\Internal\Message;
@@ -92,6 +93,22 @@ class GoogleFetchService
     public function fetchAuditRows(string $query, int $maxRows): array
     {
         return $this->searchStream($query, $maxRows, 20000);
+    }
+
+    /** Fetch one Google Ads API page; the caller supplies only a server-defined query. */
+    public function fetchAuditPage(string $query, string $pageToken = ''): array
+    {
+        $request = SearchGoogleAdsRequest::build($this->customerId, $query);
+        if ($pageToken !== '') {
+            $request->setPageToken($pageToken);
+        }
+        $page = $this->client->getGoogleAdsServiceClient()->search($request, ['timeoutMillis' => 20000])->getPage();
+        $rows = [];
+        foreach ($page as $row) {
+            $rows[] = $this->googleAdsRowToDecodedArray($row);
+        }
+
+        return ['rows' => $rows, 'provider_next_token' => (string) $page->getNextPageToken()];
     }
 
     /**

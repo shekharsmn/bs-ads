@@ -16,6 +16,19 @@ use Illuminate\Support\Facades\Http;
 
 class PerformanceCollectionService
 {
+    public function normalizeMetaMetrics(array $row, $mappings): array
+    {
+        return array_merge([
+            'spend' => (float) ($row['spend'] ?? 0), 'impressions' => (int) ($row['impressions'] ?? 0),
+            'reach' => (int) ($row['reach'] ?? 0), 'clicks' => (int) ($row['clicks'] ?? 0),
+        ], $this->metaFunnelMetrics($row), $this->metaCanonicalMetrics($row, $mappings));
+    }
+
+    public function normalizeMetaCreative(array $creative): array
+    {
+        return $this->metaCreative($creative);
+    }
+
     private const INITIAL_COLLECTION_DAYS = 30;
 
     private const INCREMENTAL_COLLECTION_DAYS = 14;
@@ -815,7 +828,7 @@ class PerformanceCollectionService
         $bodies->prepend($link['message'] ?? $video['message'] ?? null);
         $media = collect();
         $appendMedia = function (string $type, ?string $preview, ?string $source = null, ?string $assetId = null) use ($media): void {
-            if (! $preview && ! $source) {
+            if (! $preview && ! $source && ! $assetId) {
                 return;
             }
             $media->push(array_filter([

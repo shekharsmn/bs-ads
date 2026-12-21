@@ -51,6 +51,10 @@ class CollectAccountMetricsJob implements ShouldBeUnique, ShouldQueue
         if (! $account || $account->temporary) {
             return;
         }
+        if (\App\Services\MetaCollectionPlanner::enabled($account)) {
+            app(\App\Services\WorkloadQueue::class)->collection($account->id, $this->startDate, $this->endDate, $this->refreshToken);
+            return;
+        }
         $activity = $activities->beginMetricCollection($account);
         $attempt = $workflows->start($activity, 'collecting', 'metrics:'.$account->id.':'.$this->attempts().':'.($this->job?->uuid() ?? Str::uuid()));
         try {

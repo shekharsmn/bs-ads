@@ -11,6 +11,26 @@ use Throwable;
 
 class AuditProviderDiagnostics
 {
+    public function periodReach(AdAccount $account, string $level, array $range, array $externalIds, int $limit): array
+    {
+        $base = ['account_id' => $account->id, 'period' => $range, 'level' => $level, 'category' => 'period_reach', 'source' => 'provider_api'];
+        if ($account->platform->value !== 'meta' || ! config('audit_mcp.provider_reads') || ! $account->connection) return $base + ['status' => 'unavailable'];
+        $providerLevel = $level === 'ad_group' ? 'adset' : $level;
+        $id = 'act_'.preg_replace('/^act_/', '', $account->external_id);
+        sort($externalIds);
+        $key = 'audit-mcp:period-reach:'.hash('sha256', json_encode([$account->id, $account->platform_connection_id, $providerLevel, $range, $externalIds, $limit, 'unified']));
+        try {
+            $fetch = function () use ($account, $id, $providerLevel, $range, $externalIds, $limit) {
+                $params = ['level' => $providerLevel, 'time_range' => json_encode(['since' => $range[0], 'until' => $range[1]]), 'use_unified_attribution_setting' => true, 'fields' => ($providerLevel === 'account' ? '' : $providerLevel.'_id,').'reach,frequency,impressions,date_start,date_stop'];
+                if ($externalIds && $providerLevel !== 'account') $params['filtering'] = json_encode([['field' => $providerLevel.'.id', 'operator' => 'IN', 'value' => $externalIds]]);
+                return ['status' => 'observed', 'data' => $this->metaPage($account, "$id/insights", $params, $limit), 'as_of' => now()->toIso8601String(), 'note' => 'Native values are valid only for each exact entity and period.'];
+            };
+            return $base + ($account->temporary ? $fetch() : Cache::remember($key, now()->addMinutes(15), $fetch));
+        } catch (Throwable) {
+            return $base + ['status' => 'unavailable', 'reason' => 'Native period reach or frequency could not be retrieved.'];
+        }
+    }
+
     public function read(AdAccount $account, string $category, array $range, int $limit, ?string $campaignId = null, ?string $pixelId = null): array
     {
         $base = ['account_id' => $account->id, 'platform' => $account->platform->value, 'category' => $category, 'period' => $range, 'currency' => $account->currency, 'source' => 'provider_api'];

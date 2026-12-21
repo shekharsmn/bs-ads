@@ -25,6 +25,11 @@ class BackfillAuditHistory extends Command
         $months = max(1, min(12, (int) $this->option('months')));
         $end = CarbonImmutable::now($account->timezone)->subDay()->startOfDay();
         $start = $end->addDay()->subMonthsNoOverflow($months);
+        if (\App\Services\MetaCollectionPlanner::enabled($account)) {
+            $accepted = $queue->collection($account->id, $start->toDateString(), $end->toDateString(), sync: $this->option('sync'));
+            $this->info($accepted ? 'Accepted missing scope history windows.' : 'No new windows needed.');
+            return self::SUCCESS;
+        }
         $queued = 0;
         while ($start->lte($end)) {
             $last = $start->endOfMonth()->startOfDay()->min($end);

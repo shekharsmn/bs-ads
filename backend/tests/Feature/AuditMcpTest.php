@@ -84,6 +84,71 @@ class AuditMcpTest extends TestCase
         Http::assertSent(fn ($request) => $request->hasHeader('Authorization', 'Bearer fake-secret') && ! str_contains($request->url(), 'fake-secret'));
     }
 
+    public function test_google_reports_page_native_results_and_bind_cursors_to_scope(): void
+    {
+        config(['audit_mcp.provider_reads' => true]);
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Google', 'slug' => 'google']);
+        $account = $this->account($client, 'google', '456');
+        $other = $this->account($client, 'google', '789');
+        $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM asset_group_signal') && str_contains($query, 'asset_group_signal.search_theme.text') && str_contains($query, 'asset_group.id = 42') && $token === '')->once()->andReturn(['rows' => [['theme' => 'one'], ['theme' => 'two'], ['theme' => 'three']], 'provider_next_token' => 'next-google-page']);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM asset_group_signal') && $token === 'next-google-page')->once()->andReturn(['rows' => [['theme' => 'four']], 'provider_next_token' => '']);
+        $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
+        $token = $this->authorizeUser($user);
+        $args = ['scope' => 'account', 'scope_id' => $account->id, 'category' => 'google_report', 'report' => 'pmax_search_themes', 'provider_asset_group_id' => '42', 'limit' => 2];
+        $call = fn ($arguments) => $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $arguments]);
+        $first = $call($args)->assertJsonPath('result.structuredContent.data.rows.1.theme', 'two')->assertJsonPath('result.structuredContent.data.has_more_rows', true)->json('result.structuredContent.next_cursor');
+        $call(array_replace($args, ['scope_id' => $other->id, 'diagnostic_cursor' => $first]))->assertJsonPath('result.isError', true);
+        $second = $call($args + ['diagnostic_cursor' => $first])->assertJsonPath('result.structuredContent.data.rows.0.theme', 'three')->json('result.structuredContent.next_cursor');
+        $call($args + ['diagnostic_cursor' => $second])->assertJsonPath('result.structuredContent.data.rows.0.theme', 'four')->assertJsonPath('result.structuredContent.next_cursor', null)->assertJsonPath('result.structuredContent.status', 'complete');
+    }
+
+    public function test_google_comprehensive_reports_continue_after_independent_report_failure(): void
+    {
+        config(['audit_mcp.provider_reads' => true]);
+        $client = Client::create(['name' => 'PMax', 'slug' => 'pmax']);
+        $account = $this->account($client, 'google', '456');
+        $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
+        $fetch->shouldReceive('fetchAuditPage')->andReturnUsing(function ($query) {
+            if (str_starts_with($query, 'SELECT campaign.id, campaign.advertising_channel_type FROM campaign')) {
+                return ['rows' => [['campaign' => ['id' => '42', 'advertisingChannelType' => 'PERFORMANCE_MAX']]], 'provider_next_token' => ''];
+            }
+            if (str_contains($query, 'FROM customer')) {
+                throw new \RuntimeException('private provider details');
+            }
+
+            return ['rows' => [], 'provider_next_token' => ''];
+        });
+        $service = $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
+        $result = $service->read($account, ['2026-12-01', '2026-12-19'], 50, null, null, []);
+        $this->assertSame('unavailable', $result['report_outcomes']['account_tracking']);
+        $this->assertSame('empty', $result['report_outcomes']['campaign_settings']);
+        $this->assertContains('pmax_search_themes', $result['report_manifest']);
+        $this->assertNotContains('demand_gen_settings', $result['report_manifest']);
+        $this->assertStringNotContainsString('private provider details', json_encode($result));
+        $this->assertNotNull($result['next_cursor']);
+    }
+
+    public function test_client_comprehensive_google_audit_continues_across_google_accounts(): void
+    {
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Mixed client', 'slug' => 'mixed']);
+        $first = $this->account($client, 'google', '111');
+        $this->account($client, 'meta', '222');
+        $second = $this->account($client, 'google', '333');
+        $this->mock(\App\Services\AuditMcp\GoogleAuditReports::class, function ($mock) use ($first, $second) {
+            foreach ([$first, $second] as $account) {
+                $mock->shouldReceive('read')->once()->withArgs(fn ($actual, $range, $limit, $report, $cursor, $filters) => $actual->id === $account->id && $report === null && $cursor === null && $filters === [])->andReturn(['account_id' => $account->id, 'status' => 'complete', 'reports' => [], 'next_cursor' => null]);
+            }
+        });
+        $token = $this->authorizeUser($user);
+        $args = ['scope' => 'client', 'scope_id' => $client->id, 'category' => 'comprehensive'];
+        $cursor = $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $args])->assertJsonPath('result.structuredContent.account_id', $first->id)->assertJsonPath('result.structuredContent.status', 'partial')->assertJsonPath('result.structuredContent.account_ids', [$first->id, $second->id])->json('result.structuredContent.next_cursor');
+        $this->assertNotNull($cursor);
+        $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $args + ['diagnostic_cursor' => $cursor]])->assertJsonPath('result.structuredContent.account_id', $second->id)->assertJsonPath('result.structuredContent.status', 'complete')->assertJsonPath('result.structuredContent.next_cursor', null);
+    }
+
     public function test_temporary_account_is_discoverable_and_removal_revokes_audit_access(): void
     {
         \Illuminate\Support\Facades\Queue::fake();

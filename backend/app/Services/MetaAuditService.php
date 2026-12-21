@@ -52,7 +52,7 @@ class MetaAuditService
     {
         $sectionScores = [];
         foreach (array_keys(self::SECTION_WEIGHTS) as $section) {
-            $sectionResults = array_filter($results, fn($r) => $r['section'] === $section);
+            $sectionResults = array_filter($results, fn($r) => $r['section'] === $section && $r['status'] !== 'DEFERRED');
             if (!$sectionResults) { $sectionScores[$section] = 100; continue; }
             $avg = array_sum(array_column($sectionResults, 'score')) / count($sectionResults);
             $sectionScores[$section] = round($avg);
@@ -223,6 +223,7 @@ class MetaAuditService
 
     private function checkM06(): array
     {
+        if ($this->data['snapshot_normalized'] ?? false) return ['id' => 'M06', 'name' => 'Creative fatigue', 'section' => 'Creative', 'status' => 'DEFERRED', 'severity' => null, 'finding' => 'Exact period frequency is not available for every ad. Use native period reach diagnostics and quantitative deterioration signals.', 'recommendation' => 'Inspect shortlisted creatives using native period frequency.', 'score' => 0];
         $ads = $this->data['ads'] ?? [];
         $adInsightsMap = $this->data['adInsightsMap'] ?? [];
         $fatigued = [];
@@ -382,7 +383,7 @@ class MetaAuditService
     {
         $adsets = $this->data['adsets'] ?? [];
         $adsBySet = [];
-        foreach ($this->data['ads'] ?? [] as $ad) {
+        foreach ($this->data['active_ads'] ?? $this->data['ads'] ?? [] as $ad) {
             $adsBySet[$ad['adset_id']][] = $ad;
         }
         $thin = [];
@@ -524,7 +525,9 @@ class MetaAuditService
 
     private function checkM19(): array
     {
+        if (($this->data['snapshot_normalized'] ?? false) && ($this->data['reporting_objective'] ?? '') !== 'lead_gen') return ['id' => 'M19', 'name' => 'Account-level lead volume', 'section' => 'Structure', 'status' => 'DEFERRED', 'severity' => null, 'finding' => 'A lead-only benchmark is not applicable to this account objective.', 'recommendation' => 'Use objective-specific audit evidence for spend and results.', 'score' => 0];
         $adInsightsMap = $this->data['adInsightsMap'] ?? [];
+        if ($this->data['snapshot_normalized'] ?? false) $adInsightsMap = array_filter($adInsightsMap, fn ($row) => str_contains(strtolower($row['objective'] ?? ''), 'lead'));
         $totalSpend = array_sum(array_map(fn ($i) => (float) ($i['spend'] ?? 0), $adInsightsMap));
         $totalLeads = 0;
         foreach ($adInsightsMap as $ins) {
@@ -539,6 +542,9 @@ class MetaAuditService
             'total_leads' => round($totalLeads, 2),
             'ad_insight_rows' => count($adInsightsMap),
         ];
+        if ($this->data['snapshot_normalized'] ?? false) {
+            return $this->pass('M19', 'Account-level lead volume', 'Structure', "Observed {$totalLeads} leads and {$totalSpend} spend in the account currency. Review the objective-specific cost targets.", '', ['metrics' => $metrics]);
+        }
         if ($totalSpend > 500 && $totalLeads === 0) {
             return $this->fail('M19', 'Account-level lead volume', 'Structure', 'Critical', "\${$totalSpend} spent with 0 leads tracked. Conversion tracking may be broken.", 'Verify pixel lead events are firing and custom conversions are set up correctly.', [
                 'evidence' => ['lead_actions' => []],

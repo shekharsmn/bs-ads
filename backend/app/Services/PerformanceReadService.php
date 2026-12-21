@@ -126,6 +126,7 @@ class PerformanceReadService
                 'metrics' => $this->metrics($this->rowTotals($row)),
             ])->values(),
             'creative_performance' => $this->creatives->account($account, $start, $end),
+            'audit_readiness' => MetaCollectionPlanner::enabled($account) ? app(MetaCollectionCoverage::class)->readiness($account) : null,
         ];
     }
 
@@ -357,10 +358,14 @@ class PerformanceReadService
     private function aggregate(int $accountId, string $scope, string $start, string $end, array $groups = []): Builder
     {
         $query = DB::table('metric_snapshots')->where('ad_account_id', $accountId)->where('scope', $scope)
-            ->whereDate('metric_date', '>=', $start)->whereDate('metric_date', '<=', $end)
+            ->where('metric_date', '>=', $start)->where('metric_date', '<', CarbonImmutable::parse($end)->addDay()->toDateString())
             ->select($groups)->selectRaw('MAX(collected_at) as freshness');
         foreach (self::SUM_COLUMNS as $column) {
-            $query->selectRaw("SUM({$column}) as {$column}");
+            if ($column === 'reach') {
+                $day = $start === $end || in_array('metric_snapshots.metric_date', $groups, true);
+                $source = $scope === 'account' ? ' AND EXISTS (SELECT 1 FROM meta_collection_coverage verified WHERE verified.ad_account_id = metric_snapshots.ad_account_id AND verified.metric_date = metric_snapshots.metric_date AND verified.scope = metric_snapshots.scope AND verified.mapping_version = metric_snapshots.mapping_version AND verified.verified_at IS NOT NULL)' : '';
+                $query->selectRaw($day ? "CASE WHEN COUNT(*) = 1 AND COUNT(CASE WHEN 1=1{$source} THEN 1 END) = 1 THEN MAX(reach) ELSE NULL END AS reach" : 'NULL AS reach');
+            } else $query->selectRaw("SUM({$column}) as {$column}");
         }
         foreach (self::FUNNEL_COLUMNS as $column) {
             $query->selectRaw("SUM({$column}) as {$column}");
@@ -386,12 +391,14 @@ class PerformanceReadService
             ->join('ad_accounts', 'ad_accounts.id', '=', 'metric_snapshots.ad_account_id')
             ->whereIn('metric_snapshots.ad_account_id', $accountIds)
             ->where('metric_snapshots.scope', 'account')
-            ->whereDate('metric_snapshots.metric_date', '>=', $start)
-            ->whereDate('metric_snapshots.metric_date', '<=', $end)
+            ->where('metric_snapshots.metric_date', '>=', $start)->where('metric_snapshots.metric_date', '<', CarbonImmutable::parse($end)->addDay()->toDateString())
             ->select($groups)
             ->selectRaw('MAX(metric_snapshots.collected_at) as freshness');
         foreach (self::SUM_COLUMNS as $column) {
-            $query->selectRaw("SUM(metric_snapshots.{$column}) as {$column}");
+            if ($column === 'reach') {
+                $day = $start === $end || in_array('metric_snapshots.metric_date', $groups, true);
+                $query->selectRaw($day ? "CASE WHEN COUNT(*) = 1 AND COUNT(CASE WHEN EXISTS (SELECT 1 FROM meta_collection_coverage verified WHERE verified.ad_account_id = metric_snapshots.ad_account_id AND verified.metric_date = metric_snapshots.metric_date AND verified.scope = 'account' AND verified.mapping_version = metric_snapshots.mapping_version AND verified.verified_at IS NOT NULL) THEN 1 END) = 1 THEN MAX(metric_snapshots.reach) ELSE NULL END AS reach" : 'NULL AS reach');
+            } else $query->selectRaw("SUM(metric_snapshots.{$column}) as {$column}");
         }
 
         return $query->groupBy($groups);
@@ -399,12 +406,12 @@ class PerformanceReadService
 
     private function rowTotals(object $row): array
     {
-        return collect(self::SUM_COLUMNS)->mapWithKeys(fn ($column) => [$column => (float) ($row->{$column} ?? 0)])->all();
+        return collect(self::SUM_COLUMNS)->mapWithKeys(fn ($column) => [$column => $column === 'reach' && $row->reach === null ? null : (float) ($row->{$column} ?? 0)])->all();
     }
 
     private function sumRows($rows): array
     {
-        return collect(self::SUM_COLUMNS)->mapWithKeys(fn ($column) => [$column => (float) $rows->sum($column)])->all();
+        return collect(self::SUM_COLUMNS)->mapWithKeys(fn ($column) => [$column => $column === 'reach' ? ($rows->count() === 1 ? $rows->first()->reach : null) : (float) $rows->sum($column)])->all();
     }
 
     private function metrics(array $totals): array

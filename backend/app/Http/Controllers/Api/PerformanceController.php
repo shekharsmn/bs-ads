@@ -151,6 +151,8 @@ class PerformanceController extends Controller
         return [
             ...$this->performance->account($account),
             'refresh' => $this->refreshCooldown($this->accountRefreshCooldownKey($account)),
+            'meta_collection_policy' => $request->user()->canRunPerformanceAudits() && ! $request->user()->isClient() ? $account->meta_collection_policy : null,
+            'meta_collection_policy_defaults' => $account->platform->value === 'meta' ? ['daily_refresh_days' => config('meta_collection.daily_refresh_days'), 'weekly_refresh_days' => config('meta_collection.weekly_refresh_days'), 'creative_monthly_budget' => config('audit_mcp.creative_monthly_account_budget')] : null,
         ];
     }
 

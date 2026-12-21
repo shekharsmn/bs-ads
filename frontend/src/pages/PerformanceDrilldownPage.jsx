@@ -9,6 +9,7 @@ import PerformanceMetricsTable from '../components/PerformanceMetricsTable'
 import PerformancePeriodControl from '../components/PerformancePeriodControl'
 import PerformanceTrendChart from '../components/PerformanceTrendChart'
 import PerformanceFunnel from '../components/PerformanceFunnel'
+import AuditReadinessPanel from '../components/AuditReadinessPanel'
 import { ScopedAlerts, ScopedConnections, ScopedDataHealth, ScopedReports } from '../components/ScopedOperations'
 import { AsyncStateNotice } from '../components/ui/AsyncState'
 import { useAuth } from '../context/AuthContext'
@@ -72,7 +73,7 @@ export default function PerformanceDrilldownPage() {
   const updateAccountSettings = useMutation({
     mutationFn: settings => api.updateAdAccount(accountId, settings),
     onSuccess: response => {
-      queryClient.setQueryData(['performance-account', accountId], current => ({ ...response.data.account, refresh: current?.refresh }))
+      queryClient.setQueryData(['performance-account', accountId], current => ({ ...response.data.account, refresh: current?.refresh, meta_collection_policy_defaults: current?.meta_collection_policy_defaults }))
       queryClient.invalidateQueries({ queryKey: ['performance-accounts'] })
       queryClient.invalidateQueries({ queryKey: ['client-performance', clientId] })
       queryClient.invalidateQueries({ queryKey: ['account-overview', accountId] })
@@ -155,6 +156,7 @@ export default function PerformanceDrilldownPage() {
     {level === 'account' && account ? <div id="account-section-panel" className="account-section-panel" role="tabpanel">
       {section === 'details' && <>
         <AsyncStateNotice queries={activeQueries}/>
+        <AuditReadinessPanel readiness={overview.data?.audit_readiness} policy={account.meta_collection_policy} defaults={account.meta_collection_policy_defaults} saving={updateAccountSettings.isPending} onSave={['admin', 'marketer'].includes(user?.role) ? policy => updateAccountSettings.mutate({ meta_collection_policy: policy }) : undefined}/>
         <section className="performance-objective-control"><div><strong>Reporting objective</strong><small>Controls result classification and the default performance metrics for this account.</small></div>{['admin', 'marketer'].includes(user?.role) ? <select aria-label="Reporting objective" value={account.reporting_objective || ''} disabled={updateAccountSettings.isPending} onChange={event => updateAccountSettings.mutate({ reporting_objective: event.target.value || null })}><option value="">Inherit client ({reportingObjectiveLabel(account.client?.objective)})</option><option value="lead_gen">Lead generation</option><option value="ecommerce">Ecommerce</option><option value="both">Lead + ecommerce</option><option value="app_installs">App installs</option></select> : <span>{reportingObjectiveLabel(effectiveObjective)}</span>}{updateAccountSettings.isPending && <em>Saving account settings…</em>}{updateAccountSettings.isError && <em className="error">{updateAccountSettings.error?.response?.data?.message || 'Could not update the account settings.'}</em>}</section>
         <section className="performance-target-control"><div><strong>Winning cost targets</strong><small>Verdicts use these business targets first; blank targets use a leave-one-out 90-day peer median.</small></div><div className="performance-target-inputs">{[['leads', 'Target CPL'], ['purchases', 'Target purchase CPA'], ['installs', 'Target CPI']].map(([key, label]) => { const peerMedian = overview.data?.creative_performance?.fallback_targets?.[key]; const configured = account.target_costs?.[key]; return <label key={`${key}-${configured ?? ''}`}><span>{label}</span>{['admin', 'marketer'].includes(user?.role) ? <div><b>{account.currency}</b><input aria-label={label} type="number" min="0.01" step="0.01" placeholder={peerMedian ? String(Number(peerMedian).toFixed(2)) : 'Set target'} defaultValue={configured ?? ''} disabled={updateAccountSettings.isPending} onBlur={event => saveTargetCost(key, event.target.value)}/></div> : <strong>{configured ? formatMoney(configured, account.currency) : 'Using historical fallback'}</strong>}<small className="performance-target-fallback">90-day peer median: {peerMedian ? formatMoney(peerMedian, account.currency) : 'not enough peer history'}</small></label> })}</div></section>
         <section className="performance-kpis">{objectiveMetricColumns.map(column => <div key={column.key}><span>{column.label}</span><strong>{column.format(metrics?.[column.key], account?.currency)}</strong></div>)}</section>

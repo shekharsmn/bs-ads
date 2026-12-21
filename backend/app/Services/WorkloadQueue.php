@@ -28,6 +28,20 @@ final class WorkloadQueue
 
     public function collection(int $account, ?string $start = null, ?string $end = null, ?string $refresh = null, bool $sync = false, bool $rerunIfActive = false): bool
     {
+        $model = AdAccount::find($account);
+        if ($model && MetaCollectionPlanner::enabled($model)) {
+            if ($refresh !== null && $start === null) {
+                $last = \Carbon\CarbonImmutable::now($model->timezone)->subDay();
+                $end = $last->toDateString();
+                $start = $last->subDays(max(1, (int) config('meta_collection.daily_refresh_days')) - 1)->toDateString();
+            }
+            $planner = app(MetaCollectionPlanner::class);
+            $count = $planner->plan($model, $start, $end, $refresh !== null || $rerunIfActive);
+            do {
+                $dispatched = $planner->dispatchReady($account, $sync);
+            } while ($sync && $dispatched);
+            return $count > 0;
+        }
         $job = new CollectAccountMetricsJob($account, $start, $end, $refresh);
         $jobs = $this->jobs();
         if ($jobs === null && ! $sync) {

@@ -16,6 +16,7 @@ use App\Shopify\Models\Store;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -23,7 +24,7 @@ class AuditEvidenceService
 {
     private const METRICS = ['spend', 'impressions', 'clicks', 'link_clicks', 'conversions', 'leads', 'purchases', 'installs', 'conversion_value', 'page_visits', 'add_to_carts', 'checkouts', 'funnel_leads', 'funnel_purchases'];
 
-    public function __construct(private readonly AuditProviderDiagnostics $providers, private readonly CommerceReadService $commerce) {}
+    public function __construct(private readonly AuditProviderDiagnostics $providers, private readonly CommerceReadService $commerce, private readonly GoogleAuditReports $googleReports) {}
 
     public function scopes(User $user, array $input): array
     {
@@ -59,7 +60,14 @@ class AuditEvidenceService
             'parent_id' => 'sometimes|integer|min:1', 'entity_ids' => 'sometimes|array|max:100', 'entity_ids.*' => 'integer|min:1',
             'status' => 'sometimes|string|max:40', 'objective' => 'sometimes|string|max:80', 'media_type' => 'sometimes|in:image,video,carousel,text',
             'sort' => 'sometimes|in:spend,conversions,leads,purchases,conversion_value', 'cursor' => 'sometimes|integer|min:0', 'limit' => 'sometimes|integer|min:1|max:100',
-            'category' => 'sometimes|in:delivery,audience,placement,device,geo,search_terms,keywords,negatives,conversion_actions,pixel_health,change_history,creative_video,history',
+            'shortlist' => 'sometimes|boolean',
+            'category' => 'sometimes|in:delivery,audience,placement,device,geo,search_terms,keywords,negatives,conversion_actions,pixel_health,change_history,creative_video,history,comprehensive,google_report,period_reach',
+            'reach_level' => 'sometimes|in:account,campaign,ad_group,ad',
+            'report' => 'sometimes|string|in:'.implode(',', array_keys(GoogleAuditReports::reports())),
+            'diagnostic_cursor' => 'sometimes|string|max:60000',
+            'provider_campaign_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
+            'provider_ad_group_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
+            'provider_asset_group_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
             'pixel_id' => 'sometimes|string|regex:/^[0-9]{1,32}$/',
             'campaign_id' => 'sometimes|integer|min:1', 'business_context' => 'sometimes|array:objective,target_cpa,target_cpl,target_roas,aov,qualified_leads,actual_sales,persona',
             'business_context.objective' => 'sometimes|string|max:300', 'business_context.persona' => 'sometimes|string|max:500',
@@ -75,7 +83,8 @@ class AuditEvidenceService
         $end = CarbonImmutable::parse($data['end'] ?? CarbonImmutable::now($timezone)->subDay()->toDateString(), $timezone);
         $start = CarbonImmutable::parse($data['start'] ?? $end->subDays(29)->toDateString(), $timezone);
         $this->validateRange($start, $end, $timezone);
-        if ($tool === 'get_platform_diagnostics' && $data['scope'] !== 'account') {
+        $googleDiagnostic = $tool === 'get_platform_diagnostics' && in_array($data['category'] ?? '', ['comprehensive', 'google_report'], true);
+        if ($tool === 'get_platform_diagnostics' && $data['scope'] !== 'account' && ! $googleDiagnostic) {
             throw ValidationException::withMessages(['scope' => 'Platform diagnostics require an individual account.']);
         }
         $range = [$start->toDateString(), $end->toDateString()];
@@ -84,9 +93,9 @@ class AuditEvidenceService
         $result = $base + match ($tool) {
             'get_audit_overview' => $this->overview($client, $accounts, $start, $end, $data),
             'get_entity_performance' => $this->entities($accounts, $range, $data, false),
-            'get_creative_performance' => $this->entities($accounts, $range, $data + ['level' => 'ad'], true),
+            'get_creative_performance' => ($data['shortlist'] ?? false) ? $this->creativeShortlist($accounts, $start, $end, $data) : $this->entities($accounts, $range, $data + ['level' => 'ad'], true),
             'get_tracking_and_funnel' => $this->tracking($client, $accounts, $range),
-            'get_platform_diagnostics' => $this->diagnostics($accounts->first(), $range, $data),
+            'get_platform_diagnostics' => $googleDiagnostic ? $this->googleDiagnostics($accounts, $range, $data) : $this->diagnostics($accounts->first(), $range, $data),
             default => throw ValidationException::withMessages(['tool' => 'Unknown audit tool.']),
         };
         if ($data['scope'] === 'account') AuditAccountAccess::authorize($user, (int) $data['scope_id']);
@@ -121,14 +130,14 @@ class AuditEvidenceService
 
     private function query(Collection $accounts, string $level, array $range)
     {
-        return DB::table('metric_snapshots')->whereIn('metric_snapshots.ad_account_id', $accounts->pluck('id'))->where('metric_snapshots.scope', $level)->whereDate('metric_snapshots.metric_date', '>=', $range[0])->whereDate('metric_snapshots.metric_date', '<=', $range[1]);
+        return DB::table('metric_snapshots')->whereIn('metric_snapshots.ad_account_id', $accounts->pluck('id'))->where('metric_snapshots.scope', $level)->where('metric_snapshots.metric_date', '>=', $range[0])->where('metric_snapshots.metric_date', '<', CarbonImmutable::parse($range[1])->addDay()->toDateString());
     }
 
     private function sums($query, array $groups = [])
     {
         $query->select($groups)->selectRaw('COUNT(*) AS row_count, COUNT(DISTINCT metric_date) AS data_days, MIN(metric_date) AS first_date, MAX(metric_date) AS last_date, MAX(collected_at) AS freshness');
         foreach (self::METRICS as $key) {
-            $query->selectRaw("SUM({$key}) AS {$key}");
+            $query->selectRaw("CASE WHEN COUNT({$key}) = COUNT(*) THEN SUM({$key}) ELSE NULL END AS {$key}");
         }
 
         return $groups ? $query->groupBy($groups) : $query;
@@ -145,8 +154,10 @@ class AuditEvidenceService
         }
         $result = MetricCalculator::derived($values);
         unset($result['frequency']);
-        $result['cpp'] = MetricCalculator::divide((float) $values['spend'], (float) $values['purchases']);
-        $result['link_ctr'] = $values['link_clicks'] === null ? null : MetricCalculator::divide($values['link_clicks'] * 100, (float) $values['impressions']);
+        $ratios = ['ctr' => ['clicks', 'impressions', 100], 'cpc' => ['spend', 'clicks', 1], 'cpm' => ['spend', 'impressions', 1000], 'cpa' => ['spend', 'conversions', 1], 'cpl' => ['spend', 'leads', 1], 'cpi' => ['spend', 'installs', 1], 'conversion_rate' => ['conversions', 'clicks', 100], 'roas' => ['conversion_value', 'spend', 1], 'cpp' => ['spend', 'purchases', 1], 'link_ctr' => ['link_clicks', 'impressions', 100]];
+        foreach ($ratios as $key => [$numerator, $denominator, $factor]) {
+            $result[$key] = ($values[$numerator] ?? null) === null || ($values[$denominator] ?? null) === null ? null : MetricCalculator::divide($values[$numerator] * $factor, $values[$denominator]);
+        }
 
         return $result;
     }
@@ -157,10 +168,18 @@ class AuditEvidenceService
         $first = CarbonImmutable::parse($range[0]);
         $expected = collect(range(0, (int) $first->diffInDays(CarbonImmutable::parse($range[1]))))->map(fn ($day) => $first->addDays($day)->toDateString());
 
-        return $accounts->map(function ($account) use ($dates, $expected, $level) {
+        return $accounts->map(function ($account) use ($dates, $expected, $level, $range) {
             $covered = $dates->get($account->id, collect())->pluck('metric_date')->map(fn ($date) => substr((string) $date, 0, 10))->sort()->values();
-
-            return ['account_id' => $account->id, 'level' => $level, 'source' => 'sharkads_metric_snapshots', 'first_date' => $covered->first(), 'last_date' => $covered->last(), 'observed_days' => $covered->count(), 'requested_days' => $expected->count(), 'missing_dates' => $expected->diff($covered)->values()->all(), 'status' => $covered->isEmpty() ? 'unavailable' : ($covered->count() === $expected->count() ? 'complete_dates' : 'partial_dates')];
+            $result = ['account_id' => $account->id, 'level' => $level, 'source' => 'sharkads_metric_snapshots', 'first_date' => $covered->first(), 'last_date' => $covered->last(), 'observed_days' => $covered->count(), 'requested_days' => $expected->count(), 'missing_dates' => $expected->diff($covered)->values()->all(), 'status' => $covered->isEmpty() ? 'unavailable' : ($covered->count() === $expected->count() ? 'complete_dates' : 'partial_dates')];
+            if ($account->platform === \App\Enums\Platform::Meta) {
+                $verified = app(\App\Services\MetaCollectionCoverage::class)->inspect($account, $level, $range);
+                $result += $verified;
+                if (\App\Services\MetaCollectionPlanner::enabled($account)) {
+                    $result['missing_dates'] = $verified['unverified_dates'];
+                    $result['status'] = $verified['verified_complete'] ? 'complete_dates' : ($covered->isEmpty() && ! $verified['verified_days'] ? 'unavailable' : 'partial_dates');
+                }
+            }
+            return $result;
         })->all();
     }
 
@@ -174,16 +193,23 @@ class AuditEvidenceService
         $comparison = [$compareStart->toDateString(), $compareEnd->toDateString()];
         $historyRange = [$end->addDay()->subYear()->toDateString(), $range[1]];
         $byObjective = $this->sums($this->query($accounts, 'campaign', $range)->join('campaigns', 'campaigns.id', '=', 'metric_snapshots.campaign_id'), ['metric_snapshots.ad_account_id', 'campaigns.type'])->selectRaw('COUNT(DISTINCT metric_snapshots.campaign_id) AS campaign_count')->get()->groupBy('ad_account_id');
-        $accountRows = $accounts->map(function ($account) use ($range, $comparison, $historyRange, $data, $byObjective) {
+        $previousByObjective = $this->sums($this->query($accounts, 'campaign', $comparison)->join('campaigns', 'campaigns.id', '=', 'metric_snapshots.campaign_id'), ['metric_snapshots.ad_account_id', 'campaigns.type'])->selectRaw('COUNT(DISTINCT metric_snapshots.campaign_id) AS campaign_count')->get()->groupBy('ad_account_id');
+        $accountRows = $accounts->map(function ($account) use ($range, $comparison, $historyRange, $data, $byObjective, $previousByObjective) {
             $one = collect([$account]);
             $current = $this->sums($this->query($one, 'account', $range))->first();
             $previous = $this->sums($this->query($one, 'account', $comparison))->first();
             $history = $this->dailySeries($one, $historyRange, 'month');
             $grain = $data['grain'] ?? 'week';
 
-            $objectiveRows = $byObjective->get($account->id, collect())->map(fn ($row) => ['current_campaign_type' => $row->type, 'campaign_count' => (int) $row->campaign_count, 'metrics' => $this->metrics($row)])->all();
+            $currentObjectives = $byObjective->get($account->id, collect())->keyBy('type');
+            $previousObjectives = $previousByObjective->get($account->id, collect())->keyBy('type');
+            $objectiveRows = $currentObjectives->keys()->merge($previousObjectives->keys())->unique()->map(function ($type) use ($currentObjectives, $previousObjectives) {
+                $current = $currentObjectives->get($type);
+                $previous = $previousObjectives->get($type);
+                return ['current_campaign_type' => $type, 'campaign_count' => (int) ($current?->campaign_count ?? 0), 'metrics' => $this->metrics($current), 'comparison_metrics' => $this->metrics($previous)];
+            })->values()->all();
 
-            return ['account' => $this->account($account), 'current' => $this->metrics($current), 'comparison' => $this->metrics($previous), 'freshness' => $current?->freshness, 'series' => $this->dailySeries($one, $range, $grain), 'monthly_history' => $history, 'spend_by_objective' => $objectiveRows, 'history_coverage' => $this->coverage($one, 'account', $historyRange)[0]];
+            return ['account' => $this->account($account), 'current' => $this->metrics($current), 'comparison' => $this->metrics($previous), 'freshness' => $current?->freshness, 'series' => $this->dailySeries($one, $range, $grain), 'monthly_history' => $history, 'spend_by_objective' => $objectiveRows, 'history_coverage' => $this->coverage($one, 'account', $historyRange)[0], 'audit_readiness' => \App\Services\MetaCollectionPlanner::enabled($account) ? app(\App\Services\MetaCollectionCoverage::class)->readiness($account) : null];
         });
         $spendGroups = $accountRows->groupBy(fn ($row) => $row['account']['currency'])->map(fn ($rows, $currency) => ['currency' => $currency, 'observed_spend' => $rows->whereNotNull('current')->sum('current.spend'), 'accounts_with_metrics' => $rows->whereNotNull('current')->count(), 'account_count' => $rows->count()])->values();
 
@@ -200,7 +226,7 @@ class AuditEvidenceService
         })->map(function ($group, $period) {
             $total = (object) ['row_count' => $group->sum('row_count')];
             foreach (self::METRICS as $key) {
-                $total->{$key} = $group->whereNotNull($key)->isEmpty() ? null : $group->sum($key);
+                $total->{$key} = $group->whereNotNull($key)->count() !== $group->count() ? null : $group->sum($key);
             }
 
             return ['period' => $period, 'first_date' => $group->min('first_date'), 'last_date' => $group->max('last_date'), 'observed_days' => $group->count(), 'metrics' => $this->metrics($total)];
@@ -237,13 +263,27 @@ class AuditEvidenceService
         $limit = (int) ($data['limit'] ?? 25);
         $rows = $grouped->orderByDesc($data['sort'] ?? 'spend')->orderBy("metric_snapshots.$id")->offset($offset)->limit($limit)->get();
         $models = $model::whereIn('id', $rows->pluck($id))->get()->keyBy('id');
+        if ($level === 'ad_group') $models->load('campaign:id,type');
+        if ($level === 'ad') $models->load('adGroup.campaign:id,type');
+        $start = CarbonImmutable::parse($range[0]);
+        $days = (int) $start->diffInDays(CarbonImmutable::parse($range[1]), true) + 1;
+        $previousEnd = CarbonImmutable::parse($data['comparison_end'] ?? $start->subDay()->toDateString());
+        $previousStart = CarbonImmutable::parse($data['comparison_start'] ?? $previousEnd->subDays($days - 1)->toDateString());
+        $comparison = [$previousStart->toDateString(), $previousEnd->toDateString()];
+        if ($previousStart->gt($previousEnd) || $previousStart->lt($previousEnd->addDay()->subYear()) || $previousEnd->gt(CarbonImmutable::now($accounts->first()?->timezone ?? 'UTC')->subDay()->startOfDay())) throw ValidationException::withMessages(['comparison_period' => 'Choose up to 12 months of completed calendar days.']);
+        $previousRows = $this->sums($this->query($accounts, $level, $comparison)->whereIn("metric_snapshots.$id", $rows->pluck($id)), [$id, 'ad_account_id'])->get()->keyBy(fn ($row) => $row->ad_account_id.':'.$row->{$id});
+        $coverage = $this->coverage($accounts, $level, $range);
+        $comparisonCoverage = $this->coverage($accounts, $level, $comparison);
+        $verifiedAccounts = collect($coverage)->keyBy('account_id');
+        $verifiedComparisons = collect($comparisonCoverage)->keyBy('account_id');
         $accountTotals = $this->sums($this->query($accounts, 'account', $range), ['ad_account_id'])->get()->keyBy('ad_account_id');
         $accountsById = $accounts->keyBy('id');
         $firstSeen = $creative ? DB::table('metric_snapshots')->whereIn('ad_account_id', $accounts->pluck('id'))->where('scope', 'ad')->whereIn('ad_id', $rows->pluck($id))->where('spend', '>', 0)->groupBy('ad_id')->selectRaw('ad_id, MIN(metric_date) AS first_spend_date')->pluck('first_spend_date', 'ad_id') : collect();
-        $items = $rows->map(function ($row) use ($models, $id, $accountsById, $accountTotals, $creative, $firstSeen) {
+        $items = $rows->map(function ($row) use ($models, $id, $accountsById, $accountTotals, $creative, $firstSeen, $level, $previousRows, $verifiedAccounts, $verifiedComparisons) {
             $entity = $models->get($row->{$id});
             $account = $accountsById->get($row->ad_account_id);
             $metrics = $this->metrics($row);
+            $previous = $this->metrics($previousRows->get($row->ad_account_id.':'.$row->{$id}));
             $totals = $accountTotals->get($row->ad_account_id);
             $payload = $entity->only(['id', 'external_id', 'name', 'type', 'status', 'campaign_id', 'ad_group_id', 'daily_budget', 'lifetime_budget']);
             if ($creative) {
@@ -252,10 +292,38 @@ class AuditEvidenceService
                 $payload['first_observed_spend_date'] = $firstSeen->get($entity->id);
             }
 
-            return ['account_id' => $account->id, 'platform' => $account->platform->value, 'currency' => $account->currency, 'entity' => $payload, 'metrics' => $metrics, 'observed_days' => $row->data_days, 'first_date' => $row->first_date, 'last_date' => $row->last_date, 'freshness' => $row->freshness, 'spend_share_of_account' => MetricCalculator::divide((float) $row->spend, (float) ($totals?->spend ?? 0)), 'conversion_share_of_account' => MetricCalculator::divide((float) $row->conversions, (float) ($totals?->conversions ?? 0))];
+            $objective = match ($level) {'campaign' => $entity->type, 'ad_group' => $entity->campaign?->type, 'ad' => $entity->adGroup?->campaign?->type} ?: $account->effective_reporting_objective;
+            $verified = ($verifiedAccounts->get($account->id)['verified_complete'] ?? false) && ($verifiedComparisons->get($account->id)['verified_complete'] ?? false);
+            return ['account_id' => $account->id, 'platform' => $account->platform->value, 'currency' => $account->currency, 'entity' => $payload, 'objective' => $objective, 'metrics' => $metrics, 'comparison_metrics' => $previous, 'signals' => $this->performanceSignals($objective, $metrics, $previous, $verified), 'observed_days' => $row->data_days, 'first_date' => $row->first_date, 'last_date' => $row->last_date, 'freshness' => $row->freshness, 'spend_share_of_account' => MetricCalculator::divide((float) $row->spend, (float) ($totals?->spend ?? 0)), 'conversion_share_of_account' => MetricCalculator::divide((float) $row->conversions, (float) ($totals?->conversions ?? 0))];
         })->all();
 
-        return $this->page($items, $total, $offset) + ['level' => $level, 'coverage' => $this->coverage($accounts, $level, $range), 'settings_as_of' => 'Current stored metadata, not historical configuration.', 'creative_video_metrics' => $creative ? 'Use get_platform_diagnostics category creative_video for Meta native video metrics.' : null];
+        return $this->page($items, $total, $offset) + ['level' => $level, 'coverage' => $coverage, 'comparison_period' => ['start' => $comparison[0], 'end' => $comparison[1]], 'comparison_coverage' => $comparisonCoverage, 'settings_as_of' => 'Current stored metadata, not historical configuration.', 'creative_video_metrics' => $creative ? 'Use shortlist=true for coverage-aware persisted video evidence and native diagnostics for period reach.' : null];
+    }
+
+    private function performanceSignals(string $objective, ?array $current, ?array $previous, bool $verified): array
+    {
+        if (! $current || ! $previous) return [];
+        $type = strtolower($objective);
+        $metric = str_contains($type, 'sale') || str_contains($type, 'ecommerce') ? 'roas' : (str_contains($type, 'lead') ? 'cpl' : (str_contains($type, 'install') || str_contains($type, 'app') ? 'cpi' : 'cpa'));
+        $prior = $previous[$metric] ?? null;
+        $today = $current[$metric] ?? null;
+        if ($prior === null || $prior <= 0 || $today === null || ($current['impressions'] ?? 0) < 1000) return [];
+        $change = ($today / $prior - 1) * 100;
+        $declined = $metric === 'roas' ? $change < -25 : $change > 25;
+        $improved = $metric === 'roas' ? $change > 25 : $change < -25;
+        if (! $declined && ! $improved) return [];
+        return [['signal' => $declined ? 'efficiency_deterioration' : 'efficiency_improvement', 'metric' => $metric, 'current' => $today, 'comparison' => $prior, 'change_percent' => round($change, 2), 'confidence' => $verified ? 'verified_date_coverage' : 'observed_data_only', 'recommendation' => $declined ? 'Inspect delivery, creative and conversion evidence before reallocating budget.' : 'Assess volume and business targets before increasing budget.']];
+    }
+
+    private function creativeShortlist(Collection $accounts, CarbonImmutable $start, CarbonImmutable $end, array $data): array
+    {
+        $days = (int) $start->diffInDays($end) + 1;
+        $previousEnd = CarbonImmutable::parse($data['comparison_end'] ?? $start->subDay()->toDateString(), $start->timezone);
+        $previousStart = CarbonImmutable::parse($data['comparison_start'] ?? $previousEnd->subDays($days - 1)->toDateString(), $start->timezone);
+        $this->validateRange($previousStart, $previousEnd, $start->timezoneName);
+        $current = [$start->toDateString(), $end->toDateString()];
+        $previous = [$previousStart->toDateString(), $previousEnd->toDateString()];
+        return app(CreativeAuditScreening::class)->shortlist($accounts, $current, $previous, min(40, (int) ($data['limit'] ?? 30)), $data) + ['coverage' => $this->coverage($accounts, 'ad', $current), 'comparison_coverage' => $this->coverage($accounts, 'ad', $previous)];
     }
 
     private function creativeContent(array $creative): array
@@ -295,9 +363,80 @@ class AuditEvidenceService
 
     private function diagnostics(AdAccount $account, array $range, array $data): array
     {
+        if (($data['category'] ?? '') === 'period_reach') {
+            $level = $data['reach_level'] ?? 'account';
+            $ids = $data['entity_ids'] ?? [];
+            $external = [];
+            if ($ids && $level !== 'account') {
+                $query = match ($level) {
+                    'campaign' => Campaign::where('ad_account_id', $account->id),
+                    'ad_group' => AdGroup::whereHas('campaign', fn ($q) => $q->where('ad_account_id', $account->id)),
+                    'ad' => Ad::whereHas('adGroup.campaign', fn ($q) => $q->where('ad_account_id', $account->id)),
+                };
+                $external = $query->whereIn('id', $ids)->pluck('external_id')->all();
+                abort_unless(count($external) === count(array_unique($ids)), 404);
+            }
+            return $this->providers->periodReach($account, $level, $range, $external, $level === 'account' ? 1 : (int) ($data['limit'] ?? 50));
+        }
         $campaign = isset($data['campaign_id']) ? $account->campaigns()->findOrFail($data['campaign_id']) : null;
 
         return $this->providers->read($account, $data['category'] ?? 'delivery', $range, (int) ($data['limit'] ?? 50), $campaign?->external_id, $data['pixel_id'] ?? null);
+    }
+
+    private function googleDiagnostics(Collection $accounts, array $range, array $data): array
+    {
+        $report = $data['category'] === 'google_report' ? ($data['report'] ?? null) : null;
+        if ($data['category'] === 'google_report' && $report === null) {
+            throw ValidationException::withMessages(['report' => 'Choose a Google report name.']);
+        }
+        $accounts = $accounts->filter(fn (AdAccount $account) => $account->platform->value === 'google')->values();
+        if ($accounts->isEmpty()) {
+            return ['status' => 'unsupported', 'reason' => 'No Google Ads account is available in this scope.', 'next_cursor' => null];
+        }
+        $filters = array_filter([
+            'campaign' => $data['provider_campaign_id'] ?? null,
+            'ad_group' => $data['provider_ad_group_id'] ?? null,
+            'asset_group' => $data['provider_asset_group_id'] ?? null,
+        ]);
+        if (isset($data['campaign_id'])) {
+            if ($data['scope'] !== 'account') {
+                throw ValidationException::withMessages(['campaign_id' => 'Campaign filters require account scope.']);
+            }
+            $filters['campaign'] = $accounts->first()->campaigns()->findOrFail($data['campaign_id'])->external_id;
+        }
+        if ($filters && $data['scope'] !== 'account') {
+            throw ValidationException::withMessages(['scope' => 'Entity filters require an individual account.']);
+        }
+        $signature = hash('sha256', json_encode([$data['scope'], $data['scope_id'], $range, $report, $filters]));
+        $index = 0;
+        $reportCursor = null;
+        if (isset($data['diagnostic_cursor'])) {
+            try {
+                $state = json_decode(Crypt::decryptString($data['diagnostic_cursor']), true, flags: JSON_THROW_ON_ERROR);
+                if ($state['signature'] !== $signature) {
+                    throw new \InvalidArgumentException('Mismatched scope');
+                }
+                $index = $accounts->search(fn (AdAccount $account) => $account->id === $state['account_id']);
+                if ($index === false) {
+                    throw new \InvalidArgumentException('Account no longer available');
+                }
+                $reportCursor = $state['report_cursor'];
+            } catch (\Throwable) {
+                throw ValidationException::withMessages(['diagnostic_cursor' => 'Invalid or expired audit cursor. Restart with the original scope and date range.']);
+            }
+        }
+        $result = $this->googleReports->read($accounts[$index], $range, (int) ($data['limit'] ?? 50), $report, $reportCursor, $filters);
+        $nextReport = $result['next_cursor'];
+        $nextAccount = $nextReport ? $accounts[$index] : $accounts->get($index + 1);
+        $result['account_status'] = $result['status'];
+        if ($nextAccount) {
+            $result['status'] = 'partial';
+        }
+        $result['next_cursor'] = $nextAccount ? Crypt::encryptString(json_encode(['signature' => $signature, 'account_id' => $nextAccount->id, 'report_cursor' => $nextReport])) : null;
+        $result['account_ids'] = $accounts->pluck('id')->all();
+        $result['has_more_accounts'] = $index + 1 < $accounts->count();
+
+        return $result;
     }
 
     private function page(array $rows, int $total, int $offset): array

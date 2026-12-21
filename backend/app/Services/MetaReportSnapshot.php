@@ -27,7 +27,7 @@ final class MetaReportSnapshot
             $formatMix[$t] = ($formatMix[$t] ?? 0) + 1;
         }
         $topAds = [];
-        foreach (array_slice($data['ads'] ?? [], 0, 400) as $ad) {
+        foreach ($data['ads'] ?? [] as $ad) {
             $aid = $ad['id'] ?? null;
             $ins = $adInsightsMap[$aid] ?? [];
             $topAds[] = [
@@ -60,6 +60,9 @@ final class MetaReportSnapshot
             'custom_conversions_count' => count($data['customConversions'] ?? []),
             'creative_format_mix' => $formatMix,
             'top_ads_by_spend' => $topAds,
+            'evidence_source' => ($data['snapshot_normalized'] ?? false) ? 'verified_daily_snapshots' : 'live_provider',
+            'reporting_range' => $data['reporting_range'] ?? null,
+            'creative_shortlist' => $data['creative_shortlist'] ?? null,
         ];
     }
 }

@@ -13,6 +13,11 @@ class MetricSnapshot extends Model
         return ['metric_date' => 'date', 'collected_at' => 'datetime', 'spend' => 'decimal:6', 'link_clicks' => 'decimal:6', 'page_visits' => 'decimal:6', 'add_to_carts' => 'decimal:6', 'checkouts' => 'decimal:6', 'funnel_leads' => 'decimal:6', 'funnel_purchases' => 'decimal:6', 'conversions' => 'decimal:6', 'leads' => 'decimal:6', 'purchases' => 'decimal:6', 'installs' => 'decimal:6', 'conversion_value' => 'decimal:6', 'funnel_diagnostics' => 'array'];
     }
 
+    public function setMetricDateAttribute($value): void
+    {
+        $this->attributes['metric_date'] = $value === null ? null : \Carbon\CarbonImmutable::parse($value)->toDateString();
+    }
+
     public function adAccount()
     {
         return $this->belongsTo(AdAccount::class);

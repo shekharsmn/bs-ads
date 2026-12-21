@@ -11,6 +11,13 @@ final class TemporaryAuditAccounts
 {
     public function history(AdAccount $account, int $days, bool $refresh = false): array
     {
+        if (\App\Services\MetaCollectionPlanner::enabled($account)) {
+            $end = CarbonImmutable::now($account->timezone)->subDay();
+            $planner = app(\App\Services\MetaCollectionPlanner::class);
+            $count = $planner->plan($account, $end->subDays($days - 1)->toDateString(), $end->toDateString(), $refresh);
+            $planner->dispatchReady($account->id);
+            return ['queued_windows' => $count, 'windows' => self::windows($account->id)];
+        }
         $ids = DB::transaction(function () use ($account, $days, $refresh) {
             $account = AdAccount::where('temporary', true)->where('status', 'active')->lockForUpdate()->findOrFail($account->id);
             $end = CarbonImmutable::now($account->timezone)->subDay()->startOfDay();
@@ -67,6 +74,13 @@ final class TemporaryAuditAccounts
 
     public static function windows(int $accountId): array
     {
+        $account = AdAccount::find($accountId);
+        if ($account && \App\Services\MetaCollectionPlanner::enabled($account)) {
+            return DB::table('meta_collection_windows')->where('ad_account_id', $accountId)->where('state', '!=', 'split')->orderBy('priority')->orderByDesc('end_date')->get(['scope', 'start_date', 'end_date', 'state', 'error_code', 'updated_at'])->map(function ($window) {
+                $window->status = match ($window->state) { 'blocked' => 'failed', 'queued', 'retry' => 'pending', default => $window->state };
+                return $window;
+            })->all();
+        }
         return DB::table('temporary_audit_windows')->where('ad_account_id', $accountId)->orderBy('start_date')->get(['start_date', 'end_date', 'status', 'updated_at'])->all();
     }
 }

@@ -8,6 +8,7 @@ use App\Models\AlertRuleState;
 use App\Models\Campaign;
 use App\Models\MetricSnapshot;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 class AlertEngine
 {
@@ -15,13 +16,14 @@ class AlertEngine
 
     public function evaluateAccount(AdAccount $account): void
     {
-        $this->evaluateScope($account, null);
+        $coverage = MetaCollectionPlanner::enabled($account) ? DB::table('meta_collection_coverage')->where('ad_account_id', $account->id)->where('mapping_version', MetaCollectionPlanner::mappingVersion($account))->whereNotNull('verified_at')->whereIn('scope', ['account', 'campaign'])->get()->groupBy('scope')->map(fn ($rows) => $rows->keyBy('metric_date')) : null;
+        $this->evaluateScope($account, null, $coverage);
         foreach ($account->campaigns()->whereIn('status', ['ENABLED', 'ACTIVE', 'enabled', 'active'])->get() as $campaign) {
-            $this->evaluateScope($account, $campaign);
+            $this->evaluateScope($account, $campaign, $coverage);
         }
     }
 
-    private function evaluateScope(AdAccount $account, ?Campaign $campaign): void
+    private function evaluateScope(AdAccount $account, ?Campaign $campaign, ?Collection $coverage = null): void
     {
         $rules = $this->effectiveRules($account, $campaign);
         foreach ($rules as $rule) {
@@ -32,12 +34,23 @@ class AlertEngine
             $currentStart = in_array($rule->operator, ['budget_under_pacing', 'budget_over_pacing'], true)
                 ? $end->copy()->startOfMonth()
                 : $end->copy()->subDays($days - 1);
+            $verified = $coverage?->get($campaign ? 'campaign' : 'account', collect());
+            if ($coverage && ! in_array($rule->operator, ['data_stale', 'connection_error'], true)) {
+                $requiredStart = in_array($rule->operator, ['percentage_drop', 'percentage_increase'], true) ? $end->copy()->subDays(($days * 2) - 1) : $currentStart;
+                $complete = true;
+                for ($date = $requiredStart->copy(); $date->lte($end); $date->addDay()) if (! $verified->has($date->toDateString())) { $complete = false; break; }
+                if (! $complete) continue;
+            }
             $currentRows = $this->metricRows($account, $campaign, $currentStart, $end);
             $baselineRows = $this->metricRows($account, $campaign, $end->copy()->subDays(($days * 2) - 1), $end->copy()->subDays($days));
             $current = $this->aggregate($currentRows);
             $baseline = $this->aggregate($baselineRows);
             $latest = $currentRows->max('collected_at');
-            $result = $this->evaluator->evaluate($rule->operator, $rule->threshold === null ? null : (float) $rule->threshold, $current, $baseline, [
+            if ($coverage && $verified->has($end->toDateString())) $latest = $verified->get($end->toDateString())->verified_at;
+            $threshold = $rule->threshold === null ? null : (float) $rule->threshold;
+            if ($coverage && $rule->operator === 'data_stale' && $threshold !== null) $threshold = max($threshold, 26);
+            if ($coverage && in_array($rule->metric, ['frequency', 'reach'], true) && $days > 1) continue;
+            $result = $this->evaluator->evaluate($rule->operator, $threshold, $current, $baseline, [
                 'metric' => $rule->metric,
                 'minimum_spend' => $rule->minimum_spend,
                 'minimum_impressions' => $rule->minimum_impressions,

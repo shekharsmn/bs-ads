@@ -27,6 +27,7 @@ class RunMcpCreativeAnalysisJob implements ShouldQueue
 
     public function failed(?\Throwable $exception): void
     {
+        app(GeminiCreativeAudit::class)->failCache($this->runId);
         DB::table('mcp_creative_runs')->where('id', $this->runId)->whereIn('status', ['pending', 'running'])->update(['status' => 'failed', 'error' => 'Analysis timed out or failed. No automatic paid retry.', 'updated_at' => now()]);
     }
 }

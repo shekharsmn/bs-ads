@@ -104,6 +104,7 @@ class CreativePerformanceService
             $account,
             $this->rows($accounts, $start, $end),
             $this->historicalRows($accounts, $start),
+            false,
         )->firstWhere('ad.id', $ad->id)['verdict'] ?? $this->notEnough('This ad is not effectively active or has no eligible performance context.');
     }
 
@@ -128,21 +129,21 @@ class CreativePerformanceService
             ->leftJoin('metric_snapshots', function (JoinClause $join) use ($start, $end) {
                 $join->on('metric_snapshots.ad_id', '=', 'ads.id')
                     ->where('metric_snapshots.scope', 'ad')
-                    ->whereDate('metric_snapshots.metric_date', '>=', $start)
-                    ->whereDate('metric_snapshots.metric_date', '<=', $end);
+                    ->where('metric_snapshots.metric_date', '>=', $start)
+                    ->where('metric_snapshots.metric_date', '<', CarbonImmutable::parse($end)->addDay()->toDateString());
             })
             ->whereIn('ad_accounts.id', $accounts->pluck('id'))
             ->whereIn(DB::raw('LOWER(ads.status)'), self::ACTIVE_STATUSES)
             ->whereIn(DB::raw('LOWER(ad_groups.status)'), self::ACTIVE_STATUSES)
             ->whereIn(DB::raw('LOWER(campaigns.status)'), self::ACTIVE_STATUSES)
             ->groupBy([
-                'ads.id', 'ads.external_id', 'ads.name', 'ads.status', 'ads.type', 'ads.creative', 'ads.creative_refreshed_at',
+                'ads.id', 'ads.external_id', 'ads.name', 'ads.status', 'ads.type', 'ads.creative_refreshed_at',
                 'campaigns.id', 'campaigns.name', 'campaigns.type', 'ad_groups.id', 'ad_groups.name', 'ad_accounts.id', 'ad_accounts.name',
                 'ad_accounts.platform', 'ad_accounts.currency',
             ])
             ->select([
                 'ads.id as ad_id', 'ads.external_id as ad_external_id', 'ads.name as ad_name', 'ads.status as ad_status',
-                'ads.type as ad_type', 'ads.creative', 'ads.creative_refreshed_at',
+                'ads.type as ad_type', 'ads.creative_refreshed_at',
                 'campaigns.id as campaign_id', 'campaigns.name as campaign_name', 'campaigns.type as campaign_type',
                 'ad_groups.id as ad_group_id', 'ad_groups.name as ad_group_name',
                 'ad_accounts.id as ad_account_id', 'ad_accounts.name as ad_account_name',
@@ -151,7 +152,7 @@ class CreativePerformanceService
             ->selectRaw('COUNT(DISTINCT metric_snapshots.metric_date) as data_days')
             ->selectRaw('COALESCE(SUM(metric_snapshots.spend), 0) as spend')
             ->selectRaw('COALESCE(SUM(metric_snapshots.impressions), 0) as impressions')
-            ->selectRaw('COALESCE(SUM(metric_snapshots.reach), 0) as reach')
+            ->selectRaw('CASE WHEN COUNT(DISTINCT metric_snapshots.metric_date) = 1 AND ? = ? THEN MAX(metric_snapshots.reach) ELSE NULL END AS reach', [$start, $end])
             ->selectRaw('COALESCE(SUM(metric_snapshots.clicks), 0) as clicks')
             ->selectRaw('COALESCE(SUM(metric_snapshots.conversions), 0) as conversions')
             ->selectRaw('COALESCE(SUM(metric_snapshots.leads), 0) as leads')
@@ -177,16 +178,18 @@ class CreativePerformanceService
 
     private function evaluateAccount(AdAccount $account, Collection $rows, Collection $historyRows, bool $includeCreative = true): Collection
     {
-        return $rows->map(function ($row) use ($account, $historyRows, $includeCreative) {
+        $benchmarks = $this->prepareBenchmarks($account, $historyRows);
+        $creatives = $includeCreative ? Ad::whereIn('id', $rows->pluck('ad_id'))->pluck('creative', 'id') : collect();
+        return $rows->map(function ($row) use ($account, $benchmarks, $creatives) {
             $resultKey = $this->resultKey($account->effective_reporting_objective, $row);
             $results = (float) $row->{$resultKey};
             $spend = (float) $row->spend;
             $cpr = $results > 0 ? $spend / $results : null;
-            [$benchmark, $benchmarkSource] = $this->benchmark($account, $resultKey, (int) $row->ad_id, $historyRows);
+            [$benchmark, $benchmarkSource] = $this->benchmark($account, $resultKey, (int) $row->ad_id, $benchmarks);
             $metrics = [
                 'spend' => $spend,
                 'impressions' => (int) $row->impressions,
-                'reach' => (int) $row->reach,
+                'reach' => $row->reach === null ? null : (int) $row->reach,
                 'clicks' => (int) $row->clicks,
                 'conversions' => (float) $row->conversions,
                 'leads' => (float) $row->leads,
@@ -205,7 +208,7 @@ class CreativePerformanceService
                 'ad' => [
                     'id' => $row->ad_id, 'external_id' => $row->ad_external_id, 'name' => $row->ad_name,
                     'status' => $row->ad_status, 'type' => $row->ad_type,
-                    'creative' => $includeCreative && $row->creative ? json_decode($row->creative, true) : null,
+                    'creative' => $creatives->get($row->ad_id),
                     'creative_refreshed_at' => $row->creative_refreshed_at,
                 ],
                 'campaign' => ['id' => $row->campaign_id, 'name' => $row->campaign_name, 'type' => $row->campaign_type],
@@ -218,29 +221,39 @@ class CreativePerformanceService
         });
     }
 
-    private function benchmark(AdAccount $account, string $resultKey, int $adId, Collection $historyRows): array
+    private function prepareBenchmarks(AdAccount $account, Collection $historyRows): array
+    {
+        $groups = [];
+        foreach ($historyRows as $row) {
+            $key = $this->resultKey($account->effective_reporting_objective, $row);
+            $results = (float) $row->{$key};
+            if ($results >= 3 && (float) $row->spend > 0) $groups[$key][(int) $row->ad_id] = (float) $row->spend / $results;
+        }
+        foreach ($groups as $key => $values) {
+            asort($values, SORT_NUMERIC);
+            $groups[$key] = ['values' => array_values($values), 'positions' => array_flip(array_keys($values))];
+        }
+        return $groups;
+    }
+
+    private function benchmark(AdAccount $account, string $resultKey, int $adId, array $benchmarks): array
     {
         $configured = data_get($account->target_costs, $resultKey);
         if (is_numeric($configured) && (float) $configured > 0) {
             return [(float) $configured, 'configured_target'];
         }
 
-        $values = $historyRows
-            ->filter(fn ($row) => (int) $row->ad_id !== $adId && $this->resultKey($account->effective_reporting_objective, $row) === $resultKey)
-            ->map(function ($row) use ($resultKey) {
-                $results = (float) $row->{$resultKey};
-
-                return $results >= 3 ? (float) $row->spend / $results : null;
-            })
-            ->filter(fn ($value) => $value !== null && $value > 0)
-            ->sort()
-            ->values();
-
-        if ($values->isEmpty()) {
+        $group = $benchmarks[$resultKey] ?? ['values' => [], 'positions' => []];
+        $values = $group['values'];
+        $excluded = $group['positions'][$adId] ?? null;
+        $count = count($values) - ($excluded !== null ? 1 : 0);
+        if (! $count) {
             return [null, null];
         }
-
-        return [$this->median($values), '90_day_peer_median'];
+        $at = fn (int $index) => $values[$index + ($excluded !== null && $index >= $excluded ? 1 : 0)];
+        $middle = intdiv($count, 2);
+        $median = $count % 2 === 0 ? ($at($middle - 1) + $at($middle)) / 2 : $at($middle);
+        return [$median, '90_day_peer_median'];
     }
 
     private function verdict(string $platform, array $metrics, ?float $benchmark, ?string $benchmarkSource): array

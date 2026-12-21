@@ -67,7 +67,7 @@ php artisan serve --host="$API_HOST" --port="$API_PORT" &
 PID_API=$!
 echo -e "${GREEN}[API]     Laravel (local proxy target) -> http://${API_HOST}:${API_PORT}  (pid $PID_API)${NC}"
 
-QUEUES="notifications,collection,audits,reports,ad-library,ad-library-analysis,default"
+QUEUES="notifications,collection,collection-history,audits,reports,ad-library,ad-library-analysis,default"
 run_queue_worker() {
     while true; do
         if DB_QUEUE_RETRY_AFTER="${DB_QUEUE_RETRY_AFTER:-1200}" php artisan queue:work \

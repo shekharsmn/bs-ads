@@ -51,7 +51,11 @@ class MetricsQueryService
     {
         $query = $this->baseQuery($filters)->select($groups)->selectRaw('MAX(metric_snapshots.collected_at) as freshness');
         foreach (self::SUM_COLUMNS as $column) {
-            $query->selectRaw("SUM(metric_snapshots.{$column}) as {$column}");
+            if ($column === 'reach') {
+                $day = $filters['start_date'] === $filters['end_date'] || in_array('metric_snapshots.metric_date', $groups, true);
+                $source = ($filters['scope'] ?? 'account') === 'account' ? ' AND EXISTS (SELECT 1 FROM meta_collection_coverage verified WHERE verified.ad_account_id = metric_snapshots.ad_account_id AND verified.metric_date = metric_snapshots.metric_date AND verified.scope = metric_snapshots.scope AND verified.mapping_version = metric_snapshots.mapping_version AND verified.verified_at IS NOT NULL)' : '';
+                $query->selectRaw($day ? "CASE WHEN COUNT(*) = 1 AND COUNT(CASE WHEN 1=1{$source} THEN 1 END) = 1 THEN MAX(metric_snapshots.reach) ELSE NULL END AS reach" : 'NULL AS reach');
+            } else $query->selectRaw("SUM(metric_snapshots.{$column}) as {$column}");
         }
 
         return $query->groupBy($groups);
@@ -64,14 +68,14 @@ class MetricsQueryService
             ->where('ad_accounts.client_id', $filters['client_id'])
             ->where('metric_snapshots.scope', $filters['scope'] ?? 'account')
             ->when($filters['ad_account_id'] ?? null, fn (Builder $query, $id) => $query->where('metric_snapshots.ad_account_id', $id))
-            ->whereBetween('metric_snapshots.metric_date', [$filters['start_date'], $filters['end_date']]);
+            ->where('metric_snapshots.metric_date', '>=', $filters['start_date'])->where('metric_snapshots.metric_date', '<', CarbonImmutable::parse($filters['end_date'])->addDay()->toDateString());
     }
 
     private function totals(object $row): array
     {
         $totals = [];
         foreach (self::SUM_COLUMNS as $column) {
-            $totals[$column] = (float) $row->{$column};
+            $totals[$column] = $column === 'reach' && $row->{$column} === null ? null : (float) $row->{$column};
         }
 
         return $totals;

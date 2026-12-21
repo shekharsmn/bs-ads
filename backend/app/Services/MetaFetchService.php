@@ -117,16 +117,20 @@ class MetaFetchService
     public function fetchCreatives(array $ads): array
     {
         $creatives = [];
+        $byId = [];
         $fields = 'id,name,title,body,object_type,image_url,thumbnail_url,object_story_spec,asset_feed_spec';
         foreach ($ads as $ad) {
             $creativeId = $ad['creative']['id'] ?? null;
             if (!$creativeId) continue;
             try {
-                $c = $this->get($creativeId, ['fields' => $fields]);
+                if (! array_key_exists($creativeId, $byId)) $byId[$creativeId] = $this->get($creativeId, ['fields' => $fields]);
+                $c = $byId[$creativeId];
+                if (! $c) continue;
                 $c['_ad_id'] = $ad['id'];
                 $creatives[] = $c;
             } catch (\Exception) {
                 // skip
+                $byId[$creativeId] = [];
             }
         }
         return $creatives;
@@ -203,10 +207,8 @@ class MetaFetchService
 
     public function fetchAll(): array
     {
-        $accountInfo = $this->fetchAccountInfo();
-        $campaigns   = $this->fetchCampaigns();
-        $adsets      = $this->fetchAdSets();
-        $ads         = $this->fetchAds();
+        $configuration = $this->fetchConfiguration();
+        $ads = $configuration['ads'];
 
         $adInsights       = $this->fetchInsights('ad');
         $adsetInsights    = $this->fetchInsights('adset');
@@ -216,22 +218,28 @@ class MetaFetchService
         $videoIds  = $this->extractVideoIds($creatives);
         $videos    = $videoIds ? $this->fetchVideoDetails($videoIds) : [];
 
-        $pixels           = $this->fetchPixels();
-        $pixelStats       = $this->fetchPixelStats($pixels);
-        $customConversions = $this->fetchCustomConversions();
-        $audiences        = $this->fetchAudiences();
-
         $adInsightsMap       = collect($adInsights)->keyBy('ad_id')->all();
         $adsetInsightsMap    = collect($adsetInsights)->keyBy('adset_id')->all();
         $campaignInsightsMap = collect($campaignInsights)->keyBy('campaign_id')->all();
 
-        return compact(
-            'accountInfo', 'campaigns', 'adsets', 'ads',
+        return $configuration + compact(
             'adInsights', 'adInsightsMap',
             'adsetInsights', 'adsetInsightsMap',
             'campaignInsights', 'campaignInsightsMap',
-            'creatives', 'videos',
-            'pixels', 'pixelStats', 'customConversions', 'audiences'
+            'creatives', 'videos'
         );
+    }
+
+    public function fetchConfiguration(): array
+    {
+        $accountInfo = $this->fetchAccountInfo();
+        $campaigns = $this->fetchCampaigns();
+        $adsets = $this->fetchAdSets();
+        $ads = $this->fetchAds();
+        $pixels = $this->fetchPixels();
+        $pixelStats = $this->fetchPixelStats($pixels);
+        $customConversions = $this->fetchCustomConversions();
+        $audiences = $this->fetchAudiences();
+        return compact('accountInfo', 'campaigns', 'adsets', 'ads', 'pixels', 'pixelStats', 'customConversions', 'audiences');
     }
 }

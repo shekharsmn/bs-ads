@@ -5,6 +5,7 @@ return [
         'shopify' => env('SHOPIFY_ENABLED', false) ? 'shopify-sync' : null,
         'notifications' => env('QUEUE_NOTIFICATIONS', 'notifications'),
         'collection' => env('QUEUE_COLLECTION', 'collection'),
+        'collection_history' => env('META_WINDOW_COLLECTION_ENABLED', false) ? 'collection-history' : null,
         'reports' => env('QUEUE_REPORTS', 'reports'),
         'audits' => env('QUEUE_AUDITS', 'audits'),
         'ad_library' => env('QUEUE_AD_LIBRARY', 'ad-library'),
