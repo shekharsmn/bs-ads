@@ -17,6 +17,7 @@ class AuditMcpTest extends TestCase
     use RefreshDatabase;
 
     private const REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
+    private const GEMINI_REDIRECT = 'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test-connector';
 
     protected function setUp(): void
     {
@@ -39,6 +40,22 @@ class AuditMcpTest extends TestCase
         }
         $this->post('/mcp/oauth/revoke', ['client_id' => 'chatgpt-test', 'client_secret' => 'test-secret', 'token' => $token])->assertOk();
         $this->rpc($token, 'tools/list')->assertUnauthorized();
+    }
+
+    public function test_oauth_accepts_long_gemini_state_only_for_registered_callback(): void
+    {
+        $user = User::factory()->create(['role' => 'admin']);
+        $state = str_repeat('Ab_9-', 240);
+        $params = ['client_id' => 'chatgpt-test', 'redirect_uri' => self::GEMINI_REDIRECT, 'response_type' => 'code', 'scope' => 'audit:read', 'state' => $state, 'resource' => 'https://sharkads.example/mcp', 'code_challenge' => str_repeat('a', 43), 'code_challenge_method' => 'S256'];
+        $this->get('/mcp/oauth/authorize?'.http_build_query($params))->assertStatus(400);
+
+        config(['audit_mcp.redirect_uris' => [self::REDIRECT, self::GEMINI_REDIRECT]]);
+        $this->get('/mcp/oauth/authorize?'.http_build_query(array_replace($params, ['redirect_uri' => self::GEMINI_REDIRECT.'-other'])))->assertStatus(400);
+        $this->get('/mcp/oauth/authorize?'.http_build_query(array_replace($params, ['state' => str_repeat('a', 4097)])))->assertStatus(400);
+
+        $token = $this->authorizeUser($user, self::GEMINI_REDIRECT, $state);
+        $this->rpc($token, 'tools/list')->assertOk()->assertJsonCount(11, 'result.tools');
+        $this->authorizeUser($user);
     }
 
     public function test_overview_preserves_missing_dates_and_account_scope_and_ratios(): void
@@ -285,19 +302,20 @@ class AuditMcpTest extends TestCase
         Http::assertNotSent(fn ($request) => str_contains($request->url(), '/9999/stats'));
     }
 
-    private function authorizeUser(User $user): string
+    private function authorizeUser(User $user, string $redirect = self::REDIRECT, string $state = 'my-state'): string
     {
         $this->actingAs($user);
         $verifier = str_repeat('v', 64);
         $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
-        $params = ['client_id' => 'chatgpt-test', 'redirect_uri' => self::REDIRECT, 'response_type' => 'code', 'scope' => 'audit:read', 'state' => 'my-state', 'resource' => 'https://sharkads.example/mcp', 'code_challenge' => $challenge, 'code_challenge_method' => 'S256'];
+        $params = ['client_id' => 'chatgpt-test', 'redirect_uri' => $redirect, 'response_type' => 'code', 'scope' => 'audit:read', 'state' => $state, 'resource' => 'https://sharkads.example/mcp', 'code_challenge' => $challenge, 'code_challenge_method' => 'S256'];
         $this->get('/mcp/oauth/authorize?'.http_build_query($params))->assertRedirect('/mcp/oauth/consent');
         $this->get('/mcp/oauth/consent')->assertOk();
         $approval = $this->post('/mcp/oauth/consent', ['decision' => 'allow'])->assertRedirect();
         parse_str(parse_url($approval->headers->get('Location'), PHP_URL_QUERY), $returned);
-        $this->assertSame('my-state', $returned['state']);
+        $this->assertSame($redirect, explode('?', $approval->headers->get('Location'), 2)[0]);
+        $this->assertSame($state, $returned['state']);
         $this->assertSame('https://sharkads.example', $returned['iss']);
-        $exchange = ['grant_type' => 'authorization_code', 'client_id' => 'chatgpt-test', 'client_secret' => 'test-secret', 'resource' => 'https://sharkads.example/mcp', 'redirect_uri' => self::REDIRECT, 'code' => $returned['code'], 'code_verifier' => $verifier];
+        $exchange = ['grant_type' => 'authorization_code', 'client_id' => 'chatgpt-test', 'client_secret' => 'test-secret', 'resource' => 'https://sharkads.example/mcp', 'redirect_uri' => $redirect, 'code' => $returned['code'], 'code_verifier' => $verifier];
         $token = $this->post('/mcp/oauth/token', $exchange)->assertOk()->json('access_token');
         $this->post('/mcp/oauth/token', $exchange)->assertStatus(400)->assertJsonPath('error', 'invalid_grant');
 

@@ -32,6 +32,16 @@ In ChatGPT, go to [Plugins](https://chatgpt.com/plugins), select **+**, and choo
 
 References: [OpenAI MCP authentication](https://developers.openai.com/plugins/build/auth) and [Connecting and testing MCP servers in ChatGPT](https://developers.openai.com/plugins/deploy/connect-chatgpt).
 
+### Connecting Gemini
+
+Use the same MCP URL, configured OAuth client ID and secret. Append the exact callback URI displayed by Gemini to `AUDIT_MCP_REDIRECT_URIS`, preserving the existing ChatGPT callback. For example:
+
+```dotenv
+AUDIT_MCP_REDIRECT_URIS=https://chatgpt.com/connector_platform_oauth_redirect,https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-<your-connector-id>
+```
+
+Replace the example callback with the full URI from your Gemini authorization request. Do not allow an entire callback domain or wildcard. Rebuild Laravel's configuration cache after changing the deployed environment, then start a new connection in Gemini. The authorization endpoint accepts opaque OAuth state values up to 4,096 characters and returns the same state to the registered callback. Verify consent, code exchange and tool discovery in Gemini before relying on the integration.
+
 ## MCP tool contract
 
 ### Temporary prospect accounts

@@ -42,7 +42,8 @@ class AuditMcpOAuthController extends Controller
     public function authorizeRequest(Request $request)
     {
         abort_unless(self::enabled(), 404);
-        $validator = Validator::make($request->query(), ['client_id' => 'required|string|max:200', 'redirect_uri' => 'required|url|max:1000', 'response_type' => 'required|in:code', 'scope' => 'sometimes|string|max:100', 'state' => 'sometimes|string|max:1000', 'resource' => 'required|string|max:1000', 'code_challenge' => 'required|regex:/^[A-Za-z0-9_-]{43}$/', 'code_challenge_method' => 'required|in:S256']);
+        // OAuth state is opaque client data; Gemini can send more than 1,000 characters.
+        $validator = Validator::make($request->query(), ['client_id' => 'required|string|max:200', 'redirect_uri' => 'required|url|max:1000', 'response_type' => 'required|in:code', 'scope' => 'sometimes|string|max:100', 'state' => 'sometimes|string|max:4096', 'resource' => 'required|string|max:1000', 'code_challenge' => 'required|regex:/^[A-Za-z0-9_-]{43}$/', 'code_challenge_method' => 'required|in:S256']);
         abort_if($validator->fails(), 400, 'Invalid OAuth authorization request.');
         $data = $validator->validated();
         abort_unless(hash_equals(config('audit_mcp.client_id'), $data['client_id']) && in_array($data['redirect_uri'], config('audit_mcp.redirect_uris'), true) && $data['resource'] === self::resource() && ($data['scope'] ?? self::SCOPE) === self::SCOPE, 400, 'Invalid OAuth client, redirect URI, resource or scope.');
@@ -163,7 +164,7 @@ class AuditMcpOAuthController extends Controller
     private function pending(Request $request): array
     {
         $data = $request->session()->get(self::SESSION_KEY);
-        abort_unless($data && $data['requested_at'] >= now()->subMinutes(10)->timestamp, 400, 'Authorization request expired. Reconnect from ChatGPT.');
+        abort_unless($data && $data['requested_at'] >= now()->subMinutes(10)->timestamp, 400, 'Authorization request expired. Reconnect from your MCP client.');
 
         return $data;
     }
