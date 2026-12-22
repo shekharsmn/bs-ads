@@ -13,9 +13,12 @@ final class MetaInsightsGateway
 {
     private const BASE = 'https://graph.facebook.com/v24.0/';
 
-    public function pages(AdAccount $account, string $scope, string $start, string $end, ?string $reportId = null): \Generator
+    public function pages(AdAccount $account, string $scope, string $start, string $end, ?string $reportId = null, string $grain = 'day', array $filters = []): \Generator
     {
         [$url, $params] = $this->insightRequest($account, $scope, $start, $end);
+        if ($grain === 'period') unset($params['time_increment']);
+        elseif ($grain === 'month') $params['time_increment'] = 'monthly';
+        if ($filters) $params['filtering'] = json_encode(array_map(fn ($field, $ids) => ['field' => $field.'.id', 'operator' => 'IN', 'value' => $ids], array_keys($filters), array_values($filters)));
         if ($reportId !== null) {
             if (! preg_match('/^[0-9]+$/', $reportId)) throw new MetaCollectionException('invalid_async_report_id');
             $status = $this->request($account, self::BASE.$reportId, ['fields' => 'async_status,async_percent_completion'])->json('async_status');

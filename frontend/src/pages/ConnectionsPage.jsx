@@ -6,7 +6,6 @@ import { api } from '../api/client'
 import ConfirmDialog from '../components/ui/ConfirmDialog'
 import { AsyncStateNotice } from '../components/ui/AsyncState'
 import ScopeFilterBar from '../components/ScopeFilterBar'
-import AuditReadinessPanel from '../components/AuditReadinessPanel'
 import TemporaryAccountDataPanel from '../components/TemporaryAccountDataPanel'
 import { useAuth } from '../context/AuthContext'
 import { buildAccountAssignmentPayload, hasCompleteAccountAssignments } from '../lib/accountAssignments'
@@ -59,8 +58,7 @@ export default function ConnectionsPage() {
   const temporaryAction = useMutation({
     mutationFn: ({ connection, account, action }) => action === 'add'
       ? api.addTemporaryAuditAccount(connection.id, { external_id: account.external_id, reporting_objective: selection[account.external_id]?.reporting_objective || 'lead_gen' })
-      : action === 'remove' ? api.removeTemporaryAuditAccount(account.id)
-        : api.loadTemporaryAuditHistory(account.id, action === 'history' ? 365 : 60, action === 'refresh', account.platform === 'meta' && action !== 'refresh'),
+      : api.removeTemporaryAuditAccount(account.id),
     onSuccess: async (_, { connection, account, action }) => {
       setPendingTemporaryDelete(null)
       await qc.invalidateQueries({ queryKey: ['temporary-audit-accounts'] })
@@ -325,7 +323,7 @@ export default function ConnectionsPage() {
   const availableAnalyticsProperties = (analyticsPending?.properties || []).filter(property => !connectedPropertyIds.has(String(property.property_id)))
   const analyticsGroups = groupAnalyticsConnections(analyticsList)
 
-  return <Page title="Connections" subtitle="Connect advertising and analytics sources, then assign them to clients.">
+  return <Page title="Connections" subtitle="Advertising and analytics accounts">
     <AsyncStateNotice queries={[clients, connections, analyticsConnections]}/>
     <ScopeFilterBar clientId={search.get('client_id') || ''} accountId={search.get('ad_account_id') || ''} onScopeChange={setScope} onAccountChange={value => setFilter('ad_account_id', value)}><select value={search.get('platform') || ''} onChange={event => setFilter('platform', event.target.value)}><option value="">All platforms</option><option value="google">Google Ads</option><option value="meta">Meta</option></select><select value={search.get('status') || ''} onChange={event => setFilter('status', event.target.value)}><option value="">All statuses</option><option value="healthy">Healthy</option><option value="pending">Pending</option><option value="error">Error</option><option value="disconnected">Disconnected</option></select></ScopeFilterBar>
     <div className="ops-toolbar">
@@ -334,7 +332,7 @@ export default function ConnectionsPage() {
 
     {analyticsPending && <section className="analytics-setup-card"><header><div><span>Google Analytics 4</span><h2>Add a property</h2><p>The existing Google authorization is being reused. Reporting settings are configured once from the client’s Settings tab.</p></div><button aria-label="Close Analytics setup" onClick={() => setAnalyticsPending(null)}><X size={15}/></button></header>{availableAnalyticsProperties.length ? <><div className="connection-fields"><Field label="GA4 property"><select value={analyticsPropertyId} onChange={event => setAnalyticsPropertyId(event.target.value)}><option value="">Choose property</option>{availableAnalyticsProperties.map(property => <option value={property.property_id} key={property.property_id}>{property.name} · {property.account_name}</option>)}</select></Field></div><div className="connection-actions"><button onClick={() => setAnalyticsPending(null)}>Cancel</button><button className="ops-primary" disabled={!analyticsPropertyId || saveAnalytics.isPending} onClick={() => saveAnalytics.mutate()}>{saveAnalytics.isPending ? 'Saving property…' : 'Save property'}</button></div></> : <div className="account-picker-empty">Every property available to this Google account is already connected.</div>}</section>}
 
-    <section className="analytics-connections"><header className="analytics-provider-head"><div className="analytics-provider-title"><span className="connection-platform analytics"><BarChart3 size={17}/></span><div><h2>Google Analytics</h2><p>Client-wide paid and organic reporting, separate from ad attribution.</p></div></div>{user?.role === 'admin' && !analyticsPending && <div className="analytics-connect-control"><select aria-label="Client for Google Analytics" value={analyticsClientId} onChange={event => setAnalyticsClientId(event.target.value)}><option value="">Choose client</option>{clientList.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button disabled={!analyticsClientId || analyticsPreparing} onClick={beginAnalyticsSetup}><Plus size={14}/>{analyticsPreparing ? 'Loading properties…' : selectedClientHasAnalytics ? 'Add property' : 'Connect Google account'}</button></div>}</header>{analyticsGroups.length ? analyticsGroups.map(group => <div className="analytics-client-group" key={group.client?.id || group.properties[0].client_id}><div className="analytics-client-head"><div><strong>{group.client?.name || 'Client'}</strong><small>{group.properties.length} {group.properties.length === 1 ? 'property' : 'properties'} connected</small></div>{user?.role === 'admin' && <button className="analytics-reconnect" onClick={() => { const anchor = group.properties[0]; window.location.href = api.analyticsConnectionUrl({ client_id: anchor.client_id, connection_id: anchor.id }) }}><RotateCcw size={13}/> Reconnect Google account</button>}</div>{group.properties.map(connection => <article key={connection.id}><div><strong>{connection.property_name || connection.name}</strong><small>Property {connection.property_id}</small><em>{connection.is_primary ? 'Primary client reporting property' : 'Available in Client Settings'}</em>{connection.last_error && <p>{connection.last_error}</p>}</div><b className={`connection-health ${connection.status}`}>{connection.status}</b>{user?.role === 'admin' && <button className="connection-remove" aria-label={`Remove ${connection.name}`} onClick={() => removeAnalytics.mutate(connection)}><Trash2 size={14}/></button>}</article>)}</div>) : <div className="account-picker-empty">No Google Analytics properties connected.</div>}</section>
+    <section className="analytics-connections"><header className="analytics-provider-head"><div className="analytics-provider-title"><span className="connection-platform analytics"><BarChart3 size={17}/></span><div><h2>Google Analytics</h2></div></div>{user?.role === 'admin' && !analyticsPending && <div className="analytics-connect-control"><select aria-label="Client for Google Analytics" value={analyticsClientId} onChange={event => setAnalyticsClientId(event.target.value)}><option value="">Choose client</option>{clientList.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select><button disabled={!analyticsClientId || analyticsPreparing} onClick={beginAnalyticsSetup}><Plus size={14}/>{analyticsPreparing ? 'Loading properties…' : selectedClientHasAnalytics ? 'Add property' : 'Connect Google account'}</button></div>}</header>{analyticsGroups.length ? analyticsGroups.map(group => <div className="analytics-client-group" key={group.client?.id || group.properties[0].client_id}><div className="analytics-client-head"><div><strong>{group.client?.name || 'Client'}</strong><small>{group.properties.length} {group.properties.length === 1 ? 'property' : 'properties'} connected</small></div>{user?.role === 'admin' && <button className="analytics-reconnect" onClick={() => { const anchor = group.properties[0]; window.location.href = api.analyticsConnectionUrl({ client_id: anchor.client_id, connection_id: anchor.id }) }}><RotateCcw size={13}/> Reconnect Google account</button>}</div>{group.properties.map(connection => <article key={connection.id}><div><strong>{connection.property_name || connection.name}</strong><small>Property {connection.property_id}</small>{connection.is_primary && <em>Primary property</em>}{connection.last_error && <p>{connection.last_error}</p>}</div><b className={`connection-health ${connection.status}`}>{connection.status}</b>{user?.role === 'admin' && <button className="connection-remove" aria-label={`Remove ${connection.name}`} onClick={() => removeAnalytics.mutate(connection)}><Trash2 size={14}/></button>}</article>)}</div>) : <div className="account-picker-empty">No Google Analytics properties connected.</div>}</section>
 
     {showConnect && <form className="connection-setup" onSubmit={connect}>
       <div className="connection-wizard-head">
@@ -399,14 +397,14 @@ export default function ConnectionsPage() {
     {!showConnect && !editingConnection && error && <div className="connection-error">{error}</div>}
     {warning && <div className="connection-warning">{warning}</div>}
 
-    <div className="connection-list">{(connections.data || []).map(connection => {
+    <div className="connection-list advertising-connections"><header className="temporary-section-head"><h2>Ad platform connections <span>{connections.data?.length || 0}</span></h2></header>{[...(connections.data || [])].sort((a, b) => Number(b.scope === 'agency') - Number(a.scope === 'agency') || a.name.localeCompare(b.name)).map(connection => {
       const accounts = discovered[connection.id]
       const isOpen = activeConnectionId === connection.id
       const assignableClients = connection.scope === 'client' ? clientList.filter(client => client.id === connection.client_id) : clientList
       return <section className={`connection-source ${isOpen ? 'open' : ''}`} key={connection.id}>
         <div className="connection-source-row">
           <span className={`connection-platform ${connection.platform}`}><Cable size={15}/></span>
-          <div><strong>{connection.name}</strong><small>{connection.platform === 'google' ? 'Google Ads' : 'Meta Ads'} · {connection.scope === 'agency' ? 'agency access' : connection.client?.name || 'client access'}{connection.last_synced_at ? ` · checked ${new Date(connection.last_synced_at).toLocaleString()}` : ' · not checked yet'}</small>{connection.status === 'error' && <em className="connection-guidance">{connectionErrorGuidance(connection)}</em>}</div>
+          <div><strong>{connection.name}</strong><small>{connection.platform === 'google' ? 'Google Ads' : 'Meta Ads'} · {connection.scope === 'agency' ? 'Agency' : connection.client?.name || 'Client'}{connection.last_synced_at ? ` · checked ${new Date(connection.last_synced_at).toLocaleString()}` : ' · not checked yet'}</small>{connection.status === 'error' && <em className="connection-guidance">{connectionErrorGuidance(connection)}</em>}</div>
           <span className={`connection-health ${connection.status}`}>{connection.status}</span>
           <span>{connection.ad_accounts_count} assigned</span>
           {user?.role === 'admin' && <div className="connection-row-actions"><button className="connection-manage" onClick={() => isOpen && accounts ? setActiveConnectionId(null) : discover(connection)} disabled={busyConnectionId === connection.id || remove.isPending}>{busyConnectionId === connection.id ? <RefreshCw className="spin" size={14}/> : accounts && isOpen ? <ChevronDown size={14}/> : <Search size={14}/>} {busyConnectionId === connection.id ? 'Discovering…' : isOpen ? 'Close' : 'Accounts'}</button><button className="connection-icon-action" aria-label={`Edit ${connection.name}`} title="Edit connection" onClick={() => openConnectionEditor(connection)} disabled={update.isPending}><Pencil size={14}/></button><button className="connection-icon-action" aria-label={`Reconnect ${connection.name}`} title="Reconnect" onClick={() => reconnect(connection)} disabled={update.isPending}><RotateCcw size={14}/></button><button className="connection-remove" aria-label={`Remove ${connection.name}`} title="Remove connection" onClick={() => setPendingDelete(connection)} disabled={remove.isPending}><Trash2 size={14}/></button></div>}
@@ -436,32 +434,32 @@ export default function ConnectionsPage() {
               <span><strong>{account.name}</strong><small>{account.external_id} · {account.currency || 'uses client currency'} · {account.timezone || 'uses client timezone'}{account.assigned_client ? ` · assigned to ${account.assigned_client.name}` : ''}</small></span>
               <select disabled={!hasClients || connection.scope === 'client' || account.temporary} aria-label={`Client for ${account.name}`} value={selection[account.external_id]?.client_id || ''} onChange={event => updateSelection(account.external_id, { client_id: event.target.value })}><option value="">Choose client</option>{assignableClients.map(client => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
               <select disabled={account.temporary} aria-label={`Reporting objective for ${account.name}`} value={selection[account.external_id]?.reporting_objective || ''} onChange={event => updateSelection(account.external_id, { reporting_objective: event.target.value })}><option value="">Default objective</option><option value="lead_gen">Lead generation</option><option value="ecommerce">Ecommerce</option><option value="both">Lead + ecommerce</option><option value="app_installs">App installs</option></select>
-              {connection.scope === 'agency' && !account.assigned_account_id && account.selectable && <button type="button" className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({ connection, account, action: 'add' })}>Add as temporary audit account</button>}
+              {connection.scope === 'agency' && !account.assigned_account_id && account.selectable && <button type="button" className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({ connection, account, action: 'add' })}>Add temporary</button>}
               {account.temporary && <small>Temporary audit account</small>}
             </label>
           )}</div>
         </div>}
       </section>
     })}</div>
-    {user?.role === 'admin' && <section className="connection-list"><header><h2>Temporary audit accounts</h2><p>Available through the SharkAds MCP until you remove them.</p></header>
-      {temporaryAccounts.isError && <p role="alert">Could not load temporary accounts. <button className="connection-manage" onClick={() => temporaryAccounts.refetch()}>Retry</button></p>}
+    {user?.role === 'admin' && <section className="connection-list temporary-accounts-section">
+      <header className="temporary-section-head"><h2>Temporary audit accounts <span>{temporaryAccounts.data?.length || 0}</span></h2></header>
+      {temporaryAccounts.isError && <p role="alert">Could not load accounts. <button className="connection-manage" onClick={() => temporaryAccounts.refetch()}>Retry</button></p>}
+      {temporaryAccounts.isLoading && <p>Loading accounts…</p>}
       {(temporaryAccounts.data || []).map(account => <article key={account.id} className="temporary-account-card">
-        <div className="connection-row">
-          <div><strong>{account.name}</strong><small> {account.platform} · {account.external_id} · MCP ID {account.id}</small>
-            <p>{account.windows?.filter(window => window.status === 'complete').length || 0} of {account.windows?.length || 0} collection windows complete {account.windows?.some(window => window.status === 'failed') && '· Some collection failed'}</p>
-            <AuditReadinessPanel readiness={account.audit_readiness} compact/>
-          </div>
+        <div className="temporary-account-row">
+          <span className={`connection-platform ${account.platform}`}>{account.platform === 'meta' ? 'M' : 'G'}</span>
+          <div className="temporary-account-name"><strong>{account.name}</strong><small>{account.external_id} · MCP {account.id}</small></div>
+          <div className="temporary-account-state"><span className={`temporary-status ${account.initial_status}`}>{account.initial_status === 'ready' ? 'Audit ready' : account.initial_status === 'failed' ? 'Needs attention' : 'Initial import'}</span><small>{account.initial_complete || 0}/2 datasets{account.windows?.filter(window => !window.initial && ['queued', 'pending', 'running'].includes(window.status)).length > 0 && ' · Collecting'}</small></div>
+          <div className="temporary-last-refresh"><small>Last collected</small><strong>{account.last_collected_at ? new Date(account.last_collected_at).toLocaleDateString() : '—'}</strong></div>
           <div className="connection-row-actions temporary-account-actions">
-            <button className="connection-manage" aria-expanded={!!expandedTemporary[account.id]} onClick={() => setExpandedTemporary(current => ({...current, [account.id]: !current[account.id]}))}>{expandedTemporary[account.id] ? 'Hide data & readiness' : 'View data & readiness'}</button>
-            <button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'retry'})}>Collect missing 60 days</button>
-            <button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'refresh'})}>Refresh 60 days</button>
-            <button className="connection-manage" disabled={temporaryAction.isPending} onClick={() => temporaryAction.mutate({account, action: 'history'})}>{account.platform === 'meta' ? 'Optimize tiered history' : 'Load 12 months'}</button>
+            <button className="connection-manage temporary-primary" aria-expanded={!!expandedTemporary[account.id]} onClick={() => setExpandedTemporary(current => ({...current, [account.id]: !current[account.id]}))}>{expandedTemporary[account.id] ? 'Hide data' : 'View data'}</button>
             <button className="connection-remove" aria-label={`Remove ${account.name}`} onClick={() => setPendingTemporaryDelete(account)}><Trash2 size={14}/></button>
           </div>
         </div>
         {expandedTemporary[account.id] && <TemporaryAccountDataPanel account={account}/>}
       </article>)}
-      {!temporaryAccounts.isLoading && !temporaryAccounts.isError && !temporaryAccounts.data?.length && <p>No temporary audit accounts. Discover an agency connection to add one.</p>}</section>}
+      {!temporaryAccounts.isLoading && !temporaryAccounts.isError && !temporaryAccounts.data?.length && <p>No temporary accounts.</p>}
+    </section>}
     <ConfirmDialog open={Boolean(pendingTemporaryDelete)} title={`Remove ${pendingTemporaryDelete?.name || 'temporary account'}?`} description="This permanently deletes its stored SharkAds performance and creative audit data and revokes MCP access." confirmLabel="Remove temporary account" busy={temporaryAction.isPending} onClose={() => setPendingTemporaryDelete(null)} onConfirm={() => temporaryAction.mutate({ account: pendingTemporaryDelete, action: 'remove' })}/>
     <ConfirmDialog open={Boolean(pendingDelete)} title={`Remove ${pendingDelete?.name || 'connection'}?`} description={`This permanently removes the connection${pendingDelete?.ad_accounts_count ? `, its ${pendingDelete.ad_accounts_count} assigned account${pendingDelete.ad_accounts_count === 1 ? '' : 's'}, and their collected operational data` : ''}. It does not delete anything from ${pendingDelete?.platform === 'meta' ? 'Meta Ads' : 'Google Ads'}.`} confirmLabel="Remove connection" busy={remove.isPending} onClose={() => setPendingDelete(null)} onConfirm={() => remove.mutate(pendingDelete)}/>
   </Page>

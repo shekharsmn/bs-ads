@@ -62,3 +62,4 @@ Schedule::command('shopify:maintain --kind=inbox')->everyMinute()->withoutOverla
 Schedule::command('shopify:maintain')->everyFifteenMinutes()->withoutOverlapping(10);
 Schedule::command('shopify:maintain --kind=recent')->dailyAt('03:10')->withoutOverlapping(20);
 Schedule::command('shopify:maintain --kind=reconcile')->weeklyOn(0, '04:10')->withoutOverlapping(20);
+\Illuminate\Support\Facades\Schedule::call(fn () => app(\App\Services\AuditMcp\TemporaryAuditRequests::class)->dispatch())->name('temporary-audit-requests')->everyMinute()->withoutOverlapping();

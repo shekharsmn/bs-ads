@@ -26,6 +26,7 @@ final class MetaCollectionPlanner
 
     public function plan(AdAccount $account, ?string $start = null, ?string $end = null, bool $refresh = false, bool $tiered = false): int
     {
+        if ($account->temporary) return 0;
         return DB::transaction(function () use ($account, $start, $end, $refresh, $tiered) {
             $account = AdAccount::query()->where('status', 'active')->where(fn ($q) => $q->where('temporary', true)->orWhereHas('client', fn ($client) => $client->where('active', true)))->lockForUpdate()->find($account->id);
             if (! $account) return 0;

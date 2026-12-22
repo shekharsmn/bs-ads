@@ -301,12 +301,13 @@ class PerformanceCollectionService
         ];
     }
 
-    private function googleAssetGroups(AdAccount $account, string $start, string $end): array
+    public function googleAssetGroupCreatives($service, AdAccount $account, array $assetGroupIds = []): array
     {
-        $credentials = $account->connection->credentials;
-        $client = GoogleAdsClientFactory::fromRefreshToken($credentials['refresh_token'], $account->manager_external_id ?? $credentials['login_customer_id'] ?? $account->connection->manager_external_id);
-        $service = $client->getGoogleAdsServiceClient();
         $assetQuery = "SELECT campaign.id, asset_group.id, asset_group.name, asset_group.status, asset_group_asset.asset, asset_group_asset.field_type, asset.resource_name, asset.name, asset.type, asset.text_asset.text, asset.image_asset.full_size.url, asset.image_asset.mime_type, asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title FROM asset_group_asset WHERE campaign.advertising_channel_type = 'PERFORMANCE_MAX' AND asset_group_asset.status != 'REMOVED'";
+        if ($assetGroupIds) {
+            foreach ($assetGroupIds as $id) if (! preg_match('/^\d+$/', (string) $id)) throw new \InvalidArgumentException('Invalid asset group ID.');
+            $assetQuery .= ' AND asset_group.id IN ('.implode(',', $assetGroupIds).')';
+        }
         $creativeByGroup = [];
         foreach ($service->searchStream(SearchGoogleAdsStreamRequest::build($account->external_id, $assetQuery), ['timeoutMillis' => 45000])->readAll() as $chunk) {
             foreach ($chunk->getResults() as $row) {
@@ -352,6 +353,16 @@ class PerformanceCollectionService
             $creative['media'] = collect($creative['media'])->unique(fn (array $item) => $item['asset_id'] ?? $item['url'])->values()->all();
         }
         unset($creative);
+
+        return $creativeByGroup;
+    }
+
+    private function googleAssetGroups(AdAccount $account, string $start, string $end): array
+    {
+        $credentials = $account->connection->credentials;
+        $client = GoogleAdsClientFactory::fromRefreshToken($credentials['refresh_token'], $account->manager_external_id ?? $credentials['login_customer_id'] ?? $account->connection->manager_external_id);
+        $service = $client->getGoogleAdsServiceClient();
+        $creativeByGroup = $this->googleAssetGroupCreatives($service, $account);
 
         $query = $this->googleAssetGroupPerformanceQuery($start, $end);
         $groups = [];
@@ -410,37 +421,7 @@ class PerformanceCollectionService
             ? 'ad_group_ad.ad.id, ad_group_ad.ad.name, ad_group_ad.status, ad_group_ad.ad.type, '
             : 'ad_group.status, ad_group.type, ';
         $from = $level === 'ad' ? 'ad_group_ad' : 'ad_group';
-        $creativeFields = $level === 'ad'
-            ? implode(', ', [
-                'ad_group_ad.ad.final_urls', 'ad_group_ad.ad.responsive_search_ad.headlines', 'ad_group_ad.ad.responsive_search_ad.descriptions',
-                'ad_group_ad.ad.responsive_search_ad.path1', 'ad_group_ad.ad.responsive_search_ad.path2', 'ad_group_ad.ad.image_ad.preview_image_url',
-                'ad_group_ad.ad.responsive_display_ad.marketing_images', 'ad_group_ad.ad.responsive_display_ad.square_marketing_images',
-                'ad_group_ad.ad.responsive_display_ad.logo_images', 'ad_group_ad.ad.responsive_display_ad.square_logo_images',
-                'ad_group_ad.ad.responsive_display_ad.headlines', 'ad_group_ad.ad.responsive_display_ad.long_headline',
-                'ad_group_ad.ad.responsive_display_ad.descriptions', 'ad_group_ad.ad.responsive_display_ad.youtube_videos',
-                'ad_group_ad.ad.responsive_display_ad.business_name', 'ad_group_ad.ad.responsive_display_ad.call_to_action_text',
-                'ad_group_ad.ad.legacy_responsive_display_ad.short_headline', 'ad_group_ad.ad.legacy_responsive_display_ad.long_headline',
-                'ad_group_ad.ad.legacy_responsive_display_ad.description', 'ad_group_ad.ad.legacy_responsive_display_ad.business_name',
-                'ad_group_ad.ad.legacy_responsive_display_ad.marketing_image', 'ad_group_ad.ad.legacy_responsive_display_ad.square_marketing_image',
-                'ad_group_ad.ad.legacy_responsive_display_ad.logo_image', 'ad_group_ad.ad.legacy_responsive_display_ad.square_logo_image',
-                'ad_group_ad.ad.legacy_responsive_display_ad.call_to_action_text',
-                'ad_group_ad.ad.app_ad.mandatory_ad_text', 'ad_group_ad.ad.app_ad.headlines', 'ad_group_ad.ad.app_ad.descriptions',
-                'ad_group_ad.ad.app_ad.images', 'ad_group_ad.ad.app_ad.youtube_videos', 'ad_group_ad.ad.video_ad.video.asset',
-                'ad_group_ad.ad.demand_gen_multi_asset_ad.marketing_images', 'ad_group_ad.ad.demand_gen_multi_asset_ad.square_marketing_images',
-                'ad_group_ad.ad.demand_gen_multi_asset_ad.portrait_marketing_images', 'ad_group_ad.ad.demand_gen_multi_asset_ad.logo_images',
-                'ad_group_ad.ad.demand_gen_multi_asset_ad.headlines', 'ad_group_ad.ad.demand_gen_multi_asset_ad.descriptions',
-                'ad_group_ad.ad.demand_gen_multi_asset_ad.business_name', 'ad_group_ad.ad.demand_gen_multi_asset_ad.call_to_action_text',
-                'ad_group_ad.ad.demand_gen_carousel_ad.logo_image', 'ad_group_ad.ad.demand_gen_carousel_ad.headline',
-                'ad_group_ad.ad.demand_gen_carousel_ad.description', 'ad_group_ad.ad.demand_gen_carousel_ad.carousel_cards',
-                'ad_group_ad.ad.demand_gen_carousel_ad.call_to_action_text',
-                'ad_group_ad.ad.demand_gen_video_responsive_ad.headlines', 'ad_group_ad.ad.demand_gen_video_responsive_ad.long_headlines',
-                'ad_group_ad.ad.demand_gen_video_responsive_ad.descriptions', 'ad_group_ad.ad.demand_gen_video_responsive_ad.videos',
-                'ad_group_ad.ad.demand_gen_video_responsive_ad.logo_images', 'ad_group_ad.ad.demand_gen_video_responsive_ad.companion_banners',
-                'ad_group_ad.ad.demand_gen_video_responsive_ad.call_to_actions',
-                'ad_group_ad.ad.demand_gen_product_ad.headline', 'ad_group_ad.ad.demand_gen_product_ad.description',
-                'ad_group_ad.ad.demand_gen_product_ad.logo_image', 'ad_group_ad.ad.demand_gen_product_ad.call_to_action',
-            ]).', '
-            : '';
+        $creativeFields = $level === 'ad' ? self::googleCreativeFields().', ' : '';
         $query = $this->googleHierarchyPerformanceQuery($start, $end, $from, $entityFields.$creativeFields);
         $mappings = ConversionMapping::query()->where('client_id', $account->client_id)->where('platform', 'google')->where('active', true)->get()->keyBy('external_action');
         $version = $this->mappingVersion($account);
@@ -688,6 +669,39 @@ class PerformanceCollectionService
         return $metadata;
     }
 
+    public static function googleCreativeFields(): string
+    {
+        return implode(', ', [
+                'ad_group_ad.ad.final_urls', 'ad_group_ad.ad.responsive_search_ad.headlines', 'ad_group_ad.ad.responsive_search_ad.descriptions',
+                'ad_group_ad.ad.responsive_search_ad.path1', 'ad_group_ad.ad.responsive_search_ad.path2', 'ad_group_ad.ad.image_ad.preview_image_url',
+                'ad_group_ad.ad.responsive_display_ad.marketing_images', 'ad_group_ad.ad.responsive_display_ad.square_marketing_images',
+                'ad_group_ad.ad.responsive_display_ad.logo_images', 'ad_group_ad.ad.responsive_display_ad.square_logo_images',
+                'ad_group_ad.ad.responsive_display_ad.headlines', 'ad_group_ad.ad.responsive_display_ad.long_headline',
+                'ad_group_ad.ad.responsive_display_ad.descriptions', 'ad_group_ad.ad.responsive_display_ad.youtube_videos',
+                'ad_group_ad.ad.responsive_display_ad.business_name', 'ad_group_ad.ad.responsive_display_ad.call_to_action_text',
+                'ad_group_ad.ad.legacy_responsive_display_ad.short_headline', 'ad_group_ad.ad.legacy_responsive_display_ad.long_headline',
+                'ad_group_ad.ad.legacy_responsive_display_ad.description', 'ad_group_ad.ad.legacy_responsive_display_ad.business_name',
+                'ad_group_ad.ad.legacy_responsive_display_ad.marketing_image', 'ad_group_ad.ad.legacy_responsive_display_ad.square_marketing_image',
+                'ad_group_ad.ad.legacy_responsive_display_ad.logo_image', 'ad_group_ad.ad.legacy_responsive_display_ad.square_logo_image',
+                'ad_group_ad.ad.legacy_responsive_display_ad.call_to_action_text',
+                'ad_group_ad.ad.app_ad.mandatory_ad_text', 'ad_group_ad.ad.app_ad.headlines', 'ad_group_ad.ad.app_ad.descriptions',
+                'ad_group_ad.ad.app_ad.images', 'ad_group_ad.ad.app_ad.youtube_videos', 'ad_group_ad.ad.video_ad.video.asset',
+                'ad_group_ad.ad.demand_gen_multi_asset_ad.marketing_images', 'ad_group_ad.ad.demand_gen_multi_asset_ad.square_marketing_images',
+                'ad_group_ad.ad.demand_gen_multi_asset_ad.portrait_marketing_images', 'ad_group_ad.ad.demand_gen_multi_asset_ad.logo_images',
+                'ad_group_ad.ad.demand_gen_multi_asset_ad.headlines', 'ad_group_ad.ad.demand_gen_multi_asset_ad.descriptions',
+                'ad_group_ad.ad.demand_gen_multi_asset_ad.business_name', 'ad_group_ad.ad.demand_gen_multi_asset_ad.call_to_action_text',
+                'ad_group_ad.ad.demand_gen_carousel_ad.logo_image', 'ad_group_ad.ad.demand_gen_carousel_ad.headline',
+                'ad_group_ad.ad.demand_gen_carousel_ad.description', 'ad_group_ad.ad.demand_gen_carousel_ad.carousel_cards',
+                'ad_group_ad.ad.demand_gen_carousel_ad.call_to_action_text',
+                'ad_group_ad.ad.demand_gen_video_responsive_ad.headlines', 'ad_group_ad.ad.demand_gen_video_responsive_ad.long_headlines',
+                'ad_group_ad.ad.demand_gen_video_responsive_ad.descriptions', 'ad_group_ad.ad.demand_gen_video_responsive_ad.videos',
+                'ad_group_ad.ad.demand_gen_video_responsive_ad.logo_images', 'ad_group_ad.ad.demand_gen_video_responsive_ad.companion_banners',
+                'ad_group_ad.ad.demand_gen_video_responsive_ad.call_to_actions',
+                'ad_group_ad.ad.demand_gen_product_ad.headline', 'ad_group_ad.ad.demand_gen_product_ad.description',
+                'ad_group_ad.ad.demand_gen_product_ad.logo_image', 'ad_group_ad.ad.demand_gen_product_ad.call_to_action',
+            ]);
+    }
+
     private function googleCreative(array $ad, array $assets = []): array
     {
         $responsive = $ad['responsiveSearchAd'] ?? [];
@@ -886,6 +900,26 @@ class PerformanceCollectionService
             ...collect(data_get($story, 'link_data.child_attachments', []))->pluck('video_id')->all(),
             ...collect(data_get($creative, 'asset_feed_spec.videos', []))->pluck('video_id')->all(),
         ])->filter()->map(fn ($id) => (string) $id)->values()->all();
+    }
+
+    public function temporaryMetaMetrics(array $row): array
+    {
+        return ['spend' => (float) ($row['spend'] ?? 0), 'impressions' => (float) ($row['impressions'] ?? 0), 'clicks' => (float) ($row['clicks'] ?? 0)] + $this->metaFallbackMetrics($row) + $this->metaFunnelMetrics($row);
+    }
+
+    public function temporaryGoogleMetrics(AdAccount $account, array $metrics): array
+    {
+        return ['spend' => (float) ($metrics['costMicros'] ?? 0) / 1000000, 'impressions' => (float) ($metrics['impressions'] ?? 0), 'clicks' => (float) ($metrics['clicks'] ?? 0)] + $this->googleFallbackMetrics($account, $metrics);
+    }
+
+    public function temporaryCreative(string $platform, array $creative): array
+    {
+        return $platform === 'meta' ? $this->metaCreative($creative) : $this->googleCreative($creative);
+    }
+
+    public function temporaryGoogleCreative($service, AdAccount $account, array $ad): array
+    {
+        return $this->googleCreative($ad, $this->googleAssetMap($service, $account, [$ad]));
     }
 
     private function metaFallbackMetrics(array $row): array

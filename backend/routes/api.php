@@ -137,6 +137,8 @@ Route::middleware(['auth:sanctum', 'active', 'audit.mutations'])->group(function
     Route::post('/connections/{connection}/accounts/bulk', [ConnectionController::class, 'assignAccounts'])->middleware('role:admin');
     Route::get('/temporary-audit-accounts', [ConnectionController::class, 'temporaryAccounts'])->middleware('role:admin');
     Route::get('/temporary-audit-accounts/{account}/data', [ConnectionController::class, 'temporaryData'])->middleware('role:admin');
+    Route::post('/temporary-audit-accounts/{account}/data', [ConnectionController::class, 'temporaryData'])->middleware('role:admin');
+    Route::post('/temporary-audit-accounts/{account}/requests/{collectionRequest}/retry', [ConnectionController::class, 'retryTemporaryRequest'])->middleware('role:admin');
     Route::post('/connections/{connection}/temporary-accounts', [ConnectionController::class, 'addTemporaryAccount'])->middleware('role:admin');
     Route::post('/temporary-audit-accounts/{account}/history', [ConnectionController::class, 'temporaryHistory'])->middleware('role:admin');
     Route::delete('/temporary-audit-accounts/{account}', [ConnectionController::class, 'removeTemporaryAccount'])->middleware('role:admin');

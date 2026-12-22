@@ -56,7 +56,8 @@ class AuditEvidenceService
             'scope' => 'required|in:account,client', 'scope_id' => 'required|integer|min:1',
             'start' => 'sometimes|required_with:end|date_format:Y-m-d', 'end' => 'sometimes|required_with:start|date_format:Y-m-d',
             'comparison_start' => 'sometimes|required_with:comparison_end|date_format:Y-m-d', 'comparison_end' => 'sometimes|required_with:comparison_start|date_format:Y-m-d',
-            'grain' => 'sometimes|in:day,week,month', 'level' => 'sometimes|in:campaign,ad_group,ad',
+            'grain' => 'sometimes|in:day,week,month,period', 'level' => 'sometimes|in:campaign,ad_group,ad',
+            'retry' => 'sometimes|boolean',
             'parent_id' => 'sometimes|integer|min:1', 'entity_ids' => 'sometimes|array|max:100', 'entity_ids.*' => 'integer|min:1',
             'status' => 'sometimes|string|max:40', 'objective' => 'sometimes|string|max:80', 'media_type' => 'sometimes|in:image,video,carousel,text',
             'sort' => 'sometimes|in:spend,conversions,leads,purchases,conversion_value', 'cursor' => 'sometimes|integer|min:0', 'limit' => 'sometimes|integer|min:1|max:100',
@@ -90,6 +91,26 @@ class AuditEvidenceService
         $range = [$start->toDateString(), $end->toDateString()];
         $base = ['scope' => $data['scope'], 'scope_id' => (int) $data['scope_id'], 'client_id' => $client?->id, 'temporary' => $client === null, 'period' => ['start' => $range[0], 'end' => $range[1], 'timezone' => $timezone], 'as_of' => now()->toIso8601String(), 'attribution' => 'Platform-reported conversions and conversion value; accounts retain separate attribution.', 'metric_definitions' => ['ctr' => 'All clicks divided by impressions (%)', 'link_ctr' => 'Reported link clicks divided by impressions (%)', 'conversion_rate' => 'Canonical conversions divided by all clicks (%)', 'roas' => 'Attributed conversion value divided by spend', 'reach_frequency' => 'Only provider-native period values are valid. Use platform diagnostics.']];
 
+        if ($data['scope'] === 'account' && $accounts->first()->temporary && in_array($tool, ['get_audit_overview', 'get_entity_performance', 'get_creative_performance'], true)) {
+            $account = $accounts->first();
+            $result = app(TemporaryAuditEvidence::class)->read($account, $tool, $range, $data);
+            app(TemporaryAuditRequests::class)->dispatch($account->id);
+            AuditAccountAccess::authorize($user, $account->id);
+            return $base + $result;
+        }
+        if ($data['scope'] === 'account' && $accounts->first()->temporary && $tool === 'get_tracking_and_funnel') {
+            $account = $accounts->first();
+            $requests = app(TemporaryAuditRequests::class);
+            $request = $requests->request($account, 'account', $start->diffInDays($end, true) >= 60 ? 'month' : 'day', $range);
+            $requests->dispatch($account->id);
+            $metrics = $requests->totals($requests->rows($request));
+            $result = $this->tracking(null, $accounts, $range);
+            $result['platforms'][0]['funnel'] = $metrics === null ? null : array_intersect_key($metrics, array_flip(['impressions', 'clicks', 'link_clicks', 'page_visits', 'add_to_carts', 'checkouts', 'funnel_leads', 'funnel_purchases']));
+            $result['collection_requests'] = [$requests->status($request)];
+            $result['coverage'] = [['account_id' => $account->id, 'status' => $request->status === 'complete' ? 'complete_dates' : 'unavailable', 'requested_days' => (int) $start->diffInDays($end, true) + 1, 'verified_days' => $request->status === 'complete' ? (int) $start->diffInDays($end, true) + 1 : 0]];
+            AuditAccountAccess::authorize($user, $account->id);
+            return $base + $result;
+        }
         $result = $base + match ($tool) {
             'get_audit_overview' => $this->overview($client, $accounts, $start, $end, $data),
             'get_entity_performance' => $this->entities($accounts, $range, $data, false),
@@ -125,7 +146,8 @@ class AuditEvidenceService
 
     private function account(AdAccount $account): array
     {
-        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'temporary', 'effective_reporting_objective', 'monthly_budget', 'target_costs', 'last_collected_at']) + ['client' => $account->client?->only(['id', 'name', 'objective', 'goals']), 'ga4_connected' => (bool) $account->client?->primary_analytics_connection_id, 'collection_windows' => $account->temporary ? TemporaryAuditAccounts::windows($account->id) : null];
+        $requests = $account->temporary ? DB::table('temporary_audit_requests')->where('ad_account_id', $account->id)->orderByDesc('initial')->orderByDesc('id')->limit(20)->get()->map(fn ($row) => app(TemporaryAuditRequests::class)->status($row))->all() : null;
+        return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'temporary', 'effective_reporting_objective', 'monthly_budget', 'target_costs', 'last_collected_at']) + ['client' => $account->client?->only(['id', 'name', 'objective', 'goals']), 'ga4_connected' => (bool) $account->client?->primary_analytics_connection_id, 'collection_requests' => $requests];
     }
 
     private function query(Collection $accounts, string $level, array $range)
@@ -287,7 +309,7 @@ class AuditEvidenceService
             $totals = $accountTotals->get($row->ad_account_id);
             $payload = $entity->only(['id', 'external_id', 'name', 'type', 'status', 'campaign_id', 'ad_group_id', 'daily_budget', 'lifetime_budget']);
             if ($creative) {
-                $payload['creative'] = $this->creativeContent($entity->creative ?? []);
+                $payload['creative'] = self::creativeContent($entity->creative ?? []);
                 $payload['creative_refreshed_at'] = $entity->creative_refreshed_at;
                 $payload['first_observed_spend_date'] = $firstSeen->get($entity->id);
             }
@@ -326,7 +348,7 @@ class AuditEvidenceService
         return app(CreativeAuditScreening::class)->shortlist($accounts, $current, $previous, min(40, (int) ($data['limit'] ?? 30)), $data) + ['coverage' => $this->coverage($accounts, 'ad', $current), 'comparison_coverage' => $this->coverage($accounts, 'ad', $previous)];
     }
 
-    private function creativeContent(array $creative): array
+    public static function creativeContent(array $creative): array
     {
         $result = array_intersect_key($creative, array_flip(['creative_id', 'type', 'format', 'headline', 'headlines', 'descriptions', 'body', 'message', 'primary_text', 'primary_texts', 'title', 'call_to_action', 'cta', 'destination_url', 'destination_urls', 'final_urls', 'link_url', 'concept', 'persona', 'angle', 'analysis']));
         $result['media'] = collect($creative['media'] ?? [])->filter(fn ($item) => is_array($item))->take(10)->map(function ($item, $index) {

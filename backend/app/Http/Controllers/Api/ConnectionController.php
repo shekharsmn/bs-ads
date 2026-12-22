@@ -8,7 +8,7 @@ use App\Models\AdAccount;
 use App\Models\Client;
 use App\Models\PlatformConnection;
 use App\Services\ClientAccess;
-use App\Services\AuditMcp\TemporaryAuditAccounts;
+use App\Services\AuditMcp\TemporaryAuditRequests;
 use App\Services\GoogleAdsAccountDiscovery;
 use App\Services\WorkloadQueue;
 use Carbon\CarbonImmutable;
@@ -267,12 +267,14 @@ class ConnectionController extends Controller
         abort_unless($request->user()->isAdmin(), 403);
 
         return AdAccount::where('temporary', true)->orderBy('name')->get()->map(function ($account) {
-            $windows = TemporaryAuditAccounts::windows($account->id);
-            return $account->toArray() + ['windows' => $windows, 'audit_readiness' => TemporaryAuditAccounts::readiness($account, $windows)];
+            $requests = app(\App\Services\AuditMcp\TemporaryAuditRequests::class);
+            $windows = DB::table('temporary_audit_requests')->where('ad_account_id', $account->id)->orderByDesc('initial')->orderByDesc('id')->limit(50)->get()->map(fn ($row) => $requests->status($row))->all();
+            $initial = collect($windows)->where('initial', true);
+            return $account->toArray() + ['windows' => $windows, 'initial_status' => $initial->count() === 2 && $initial->every(fn ($row) => $row['status'] === 'complete') ? 'ready' : ($initial->contains('status', 'failed') ? 'failed' : 'collecting'), 'initial_complete' => $initial->where('status', 'complete')->count()];
         });
     }
 
-    public function addTemporaryAccount(Request $request, PlatformConnection $connection, TemporaryAuditAccounts $temporary)
+    public function addTemporaryAccount(Request $request, PlatformConnection $connection, TemporaryAuditRequests $requests)
     {
         abort_unless($request->user()->isAdmin(), 403);
         abort_unless($connection->scope === 'agency' && $connection->client_id === null, 422, 'Use an agency connection for temporary accounts.');
@@ -294,30 +296,31 @@ class ConnectionController extends Controller
                 'target_costs' => $data['target_costs'] ?? null,
             ]);
         }));
-        $history = $temporary->history($account, 60);
+        $history = array_map(fn ($row) => $requests->status($row), $requests->initialize($account));
+        $requests->dispatch($account->id);
 
         return response()->json(['account' => $account, 'collection' => $history], 201);
     }
 
-    public function temporaryHistory(Request $request, AdAccount $account, TemporaryAuditAccounts $temporary)
+    public function temporaryHistory(Request $request, AdAccount $account, TemporaryAuditRequests $requests)
     {
         abort_unless($request->user()->isAdmin() && $account->temporary, 403);
         $data = $request->validate(['days' => 'required|integer|min:1|max:366', 'refresh' => 'sometimes|boolean', 'tiered' => 'sometimes|boolean']);
 
-        return $temporary->history($account, (int) $data['days'], (bool) ($data['refresh'] ?? false), (bool) ($data['tiered'] ?? false));
+        $end = \Carbon\CarbonImmutable::now($account->timezone)->subDay();
+        $range = [$end->subDays($data['days'] - 1)->toDateString(), $end->toDateString()];
+        return ['requests' => [$requests->status($requests->request($account, 'account', $data['days'] > 60 ? 'month' : 'day', $range, [], false, true)), $requests->status($requests->request($account, 'campaign', $data['days'] > 90 ? 'month' : 'period', $range, [], false, true))]];
     }
 
-    public function temporaryData(Request $request, AdAccount $account, \App\Services\AuditMcp\AuditEvidenceService $evidence)
+    public function temporaryData(Request $request, AdAccount $account, \App\Services\AuditMcp\TemporaryAuditEvidence $evidence)
     {
         abort_unless($request->user()->isAdmin() && $account->temporary, 403);
-        $data = $request->validate(['days' => 'required|integer|min:1|max:365', 'level' => 'required|in:account,campaign,ad_group,ad', 'cursor' => 'sometimes|integer|min:0']);
+        $data = $request->validate(['days' => 'required|integer|min:1|max:365', 'level' => 'required|in:account,campaign,ad_group,ad', 'cursor' => 'sometimes|integer|min:0', 'parent_id' => 'sometimes|integer|min:1', 'retry' => 'sometimes|boolean']);
         $end = \Carbon\CarbonImmutable::now($account->timezone)->subDay();
-        $input = ['scope' => 'account', 'scope_id' => $account->id, 'start' => $end->subDays($data['days'] - 1)->toDateString(), 'end' => $end->toDateString(), 'cursor' => $data['cursor'] ?? 0, 'limit' => 25];
-        if ($data['level'] === 'account') {
-            $result = $evidence->read($request->user(), 'get_audit_overview', $input);
-            return ['period' => $result['period'], 'coverage' => $result['coverage'], 'rows' => [['entity' => ['name' => $account->name], 'currency' => $account->currency, 'metrics' => $result['accounts'][0]['current']]], 'next_cursor' => null];
-        }
-        return $evidence->read($request->user(), 'get_entity_performance', $input + ['level' => $data['level']]);
+        $range = [$end->subDays($data['days'] - 1)->toDateString(), $end->toDateString()];
+        $result = $evidence->read($account, $data['level'] === 'account' ? 'get_audit_overview' : 'get_entity_performance', $range, $data + ['limit' => 25], $request->isMethod('POST'));
+        if ($request->isMethod('POST')) app(\App\Services\AuditMcp\TemporaryAuditRequests::class)->dispatch($account->id);
+        return $result;
     }
 
     public function removeTemporaryAccount(Request $request, AdAccount $account)
@@ -329,6 +332,16 @@ class ConnectionController extends Controller
         });
 
         return response()->noContent();
+    }
+
+    public function retryTemporaryRequest(Request $request, AdAccount $account, int $collectionRequest, TemporaryAuditRequests $requests)
+    {
+        abort_unless($request->user()->isAdmin() && $account->temporary, 403);
+        $query = DB::table('temporary_audit_requests')->where('ad_account_id', $account->id)->where('id', $collectionRequest);
+        abort_unless($query->exists(), 404);
+        (clone $query)->where('status', 'failed')->update(['status' => 'pending', 'attempts' => 0, 'error_code' => null, 'retry_at' => null, 'lease_token' => null, 'updated_at' => now()]);
+        $requests->dispatch($account->id);
+        return $requests->status($query->first());
     }
 
     private function discoverMeta(PlatformConnection $connection): array

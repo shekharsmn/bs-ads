@@ -71,6 +71,8 @@ export const api = {
   addTemporaryAuditAccount: (id, data) => client.post(`/api/connections/${id}/temporary-accounts`, data),
   loadTemporaryAuditHistory: (id, days, refresh = false, tiered = false) => client.post(`/api/temporary-audit-accounts/${id}/history`, { days, refresh, tiered }),
   getTemporaryAuditData: (id, params) => client.get(`/api/temporary-audit-accounts/${id}/data`, { params }),
+  requestTemporaryAuditData: (id, params) => client.post(`/api/temporary-audit-accounts/${id}/data`, params),
+  retryTemporaryAuditRequest: (id, requestId) => client.post(`/api/temporary-audit-accounts/${id}/requests/${requestId}/retry`),
   removeTemporaryAuditAccount: (id) => client.delete(`/api/temporary-audit-accounts/${id}`),
   updateAdAccount: (id, data) => client.patch(`/api/ad-accounts/${id}`, data),
   deleteAdAccount: (id) => client.delete(`/api/ad-accounts/${id}`),

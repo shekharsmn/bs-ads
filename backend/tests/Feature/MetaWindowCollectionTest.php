@@ -33,11 +33,12 @@ class MetaWindowCollectionTest extends TestCase
         $response = $this->getJson('/api/temporary-audit-accounts')->assertOk()
             ->assertJsonPath('0.id', $accountId)
             ->assertJsonPath('0.name', 'Prospect')
-            ->assertJsonPath('0.audit_readiness.quick.ready', false)
-            ->assertJsonPath('0.audit_readiness.comprehensive.ready', false);
-        $this->assertSame(0, (int) $response->json('0.audit_readiness.collection_stats.rows'));
+            ->assertJsonPath('0.initial_status', 'collecting')
+            ->assertJsonPath('0.initial_complete', 0);
+        $this->assertDatabaseCount('temporary_audit_requests', 2);
+        $this->assertDatabaseCount('meta_collection_windows', 0);
         $this->getJson('/api/temporary-audit-accounts/'.$accountId.'/data?days=30&level=account')->assertOk()
-            ->assertJsonPath('coverage.0.verified_days', 0)->assertJsonPath('rows.0.metrics', null);
+            ->assertJsonPath('coverage.0.verified_days', 0)->assertJsonCount(0, 'rows');
         $this->getJson('/api/temporary-audit-accounts/'.$accountId.'/data?days=30&level=campaign')->assertOk()
             ->assertJsonPath('coverage.0.verified_days', 0)->assertJsonCount(0, 'rows');
 

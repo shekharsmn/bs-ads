@@ -33,7 +33,7 @@ class AuditMcpTest extends TestCase
         $user = User::factory()->create(['role' => 'admin']);
         $token = $this->authorizeUser($user);
         $this->rpc($token, 'initialize', ['protocolVersion' => '2025-06-18'])->assertJsonPath('result.protocolVersion', '2025-06-18');
-        $response = $this->rpc($token, 'tools/list')->assertOk()->assertJsonCount(10, 'result.tools');
+        $response = $this->rpc($token, 'tools/list')->assertOk()->assertJsonCount(11, 'result.tools');
         foreach ($response->json('result.tools') as $tool) {
             $this->assertSame($tool['name'] !== 'run_gemini_creative_analysis', $tool['annotations']['readOnlyHint']);
         }
@@ -158,7 +158,8 @@ class AuditMcpTest extends TestCase
         \Illuminate\Support\Facades\Cache::put('temporary-audit-discovery:'.$admin->id.':'.$connection->id, [['external_id' => 'act_1234', 'name' => 'Prospect', 'currency' => 'INR', 'timezone' => 'Asia/Kolkata', 'selectable' => true]], 600);
         $this->actingAs($admin);
         $accountId = $this->postJson('/api/connections/'.$connection->id.'/temporary-accounts', ['external_id' => 'act_1234'])->assertCreated()->assertJsonPath('account.temporary', true)->json('account.id');
-        $this->assertDatabaseCount('temporary_audit_windows', 9);
+        $this->assertDatabaseCount('temporary_audit_windows', 0);
+        $this->assertDatabaseCount('temporary_audit_requests', 2);
         $account = AdAccount::findOrFail($accountId);
         $this->assertNull($account->client_id);
         $this->snapshot($account, '2026-12-01', 100, 10, 1);
@@ -170,6 +171,7 @@ class AuditMcpTest extends TestCase
         $this->assertDatabaseMissing('ad_accounts', ['id' => $accountId]);
         $this->assertDatabaseMissing('metric_snapshots', ['ad_account_id' => $accountId]);
         $this->assertDatabaseMissing('temporary_audit_windows', ['ad_account_id' => $accountId]);
+        $this->assertDatabaseMissing('temporary_audit_requests', ['ad_account_id' => $accountId]);
         $this->assertDatabaseHas('platform_connections', ['id' => $connection->id]);
         $this->rpc($token, 'tools/call', ['name' => 'get_audit_overview', 'arguments' => $arguments])->assertJsonPath('result.isError', true);
     }

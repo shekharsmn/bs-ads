@@ -36,7 +36,11 @@ References: [OpenAI MCP authentication](https://developers.openai.com/plugins/bu
 
 ### Temporary prospect accounts
 
-In Connections, use an agency Meta or Google connection and discover accounts. Select the reporting objective and choose **Add as temporary audit account**. SharkAds queues the previous 60 completed calendar days. The Temporary audit accounts section shows collection status, offers a 60-day refresh and 12-month history collection, and allows permanent removal. Audit-authorized staff can find these accounts using `list_audit_scopes`. Temporary accounts have no client, GA4 or Shopify context. Removing one deletes its stored account hierarchy, metrics, creative quotes and results, and revokes MCP access. Shared provider credentials are preserved. Anonymous AI cost records are retained for budget accounting.
+In Connections, discover accounts using an agency Meta or Google connection. Choose the reporting objective and **Add temporary**. SharkAds initially requests 30 completed calendar days of daily account metrics and period campaign summaries. Select **View data** to inspect coverage, request a period and level, drill into selected entities, or retry failed requests. Temporary accounts refresh only when an audit or user-requested data view needs fresh evidence.
+
+Audit-authorized staff can find accounts using `list_audit_scopes`. For temporary accounts, use `get_audit_overview` for the relevant dates. Long ranges return monthly account and campaign evidence. Inspect `campaign_selection` and request relevant entity performance using `parent_id` or `entity_ids`; use `get_creative_performance` for selected creative candidates. If a response contains `collection_requests`, use `get_audit_collection_status` with the returned account and request IDs, then repeat the original evidence read when complete. Existing verified data is reused when available. Paid Gemini analysis still requires approval of the quote.
+
+Temporary accounts have no client, GA4 or Shopify context. Removing one deletes its stored account hierarchy, metrics, scoped evidence requests, creative quotes and results, and revokes MCP access. Shared provider credentials are preserved. Anonymous AI cost records are retained for budget accounting.
 
 ### Creative media and Gemini
 
