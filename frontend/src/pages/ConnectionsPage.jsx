@@ -442,7 +442,7 @@ export default function ConnectionsPage() {
       </section>
     })}</div>
     {user?.role === 'admin' && <section className="connection-list temporary-accounts-section">
-      <header className="temporary-section-head"><h2>Temporary audit accounts <span>{temporaryAccounts.data?.length || 0}</span></h2></header>
+      <header className="temporary-section-head"><h2>Temporary audit accounts <span>{temporaryAccounts.data?.length ?? '—'}</span></h2></header>
       {temporaryAccounts.isError && <p role="alert">Could not load accounts. <button className="connection-manage" onClick={() => temporaryAccounts.refetch()}>Retry</button></p>}
       {temporaryAccounts.isLoading && <p>Loading accounts…</p>}
       {(temporaryAccounts.data || []).map(account => <article key={account.id} className="temporary-account-card">

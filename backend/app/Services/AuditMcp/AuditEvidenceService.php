@@ -146,7 +146,7 @@ class AuditEvidenceService
 
     private function account(AdAccount $account): array
     {
-        $requests = $account->temporary ? DB::table('temporary_audit_requests')->where('ad_account_id', $account->id)->orderByDesc('initial')->orderByDesc('id')->limit(20)->get()->map(fn ($row) => app(TemporaryAuditRequests::class)->status($row))->all() : null;
+        $requests = $account->temporary ? app(TemporaryAuditRequests::class)->history($account->id, 20) : null;
         return $account->only(['id', 'client_id', 'external_id', 'name', 'platform', 'currency', 'timezone', 'status', 'temporary', 'effective_reporting_objective', 'monthly_budget', 'target_costs', 'last_collected_at']) + ['client' => $account->client?->only(['id', 'name', 'objective', 'goals']), 'ga4_connected' => (bool) $account->client?->primary_analytics_connection_id, 'collection_requests' => $requests];
     }
 

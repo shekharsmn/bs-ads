@@ -104,7 +104,7 @@ final class TemporaryAuditRequests
         if ($accountId === null) AdAccount::where('temporary', true)->where('status', 'active')->whereNull('temporary_audit_initialized_at')->chunkById(50, fn ($accounts) => $accounts->each(fn ($account) => $this->initialize($account)));
         // Recover a lost queue delivery or a worker that died before publishing.
         DB::table('temporary_audit_requests')->when($accountId, fn ($q) => $q->where('ad_account_id', $accountId))->whereIn('status', ['queued', 'running'])->where('updated_at', '<', now()->subMinutes(20))->update(['status' => 'failed', 'lease_token' => null, 'error_code' => 'worker_timeout', 'updated_at' => now()]);
-        foreach (DB::table('temporary_audit_requests')->when($accountId, fn ($q) => $q->where('ad_account_id', $accountId))->where('status', 'pending')->where(fn ($q) => $q->whereNull('retry_at')->orWhere('retry_at', '<=', now()))->orderByDesc('initial')->orderBy('id')->limit(50)->get() as $request) {
+        foreach (DB::table('temporary_audit_requests')->when($accountId, fn ($q) => $q->where('ad_account_id', $accountId))->where('status', 'pending')->where(fn ($q) => $q->whereNull('retry_at')->orWhere('retry_at', '<=', now()))->orderByDesc('initial')->orderBy('id')->limit(50)->get(['id', 'ad_account_id']) as $request) {
             $token = (string) Str::uuid();
             $claimed = DB::transaction(function () use ($request, $token) {
                 $account = AdAccount::where('temporary', true)->where('status', 'active')->lockForUpdate()->find($request->ad_account_id);
@@ -116,6 +116,15 @@ final class TemporaryAuditRequests
             try { CollectTemporaryAuditRequest::dispatch($request->id, $token); }
             catch (\Throwable) { DB::table('temporary_audit_requests')->where('id', $request->id)->where('lease_token', $token)->update(['status' => 'pending', 'lease_token' => null, 'retry_at' => now()->addMinute(), 'updated_at' => now()]); }
         }
+    }
+
+    public function history(int $accountId, int $limit): array
+    {
+        // Never sort or transfer the potentially large JSON evidence for a status listing.
+        return DB::table('temporary_audit_requests')->where('ad_account_id', $accountId)
+            ->orderByDesc('initial')->orderByDesc('id')->limit($limit)
+            ->get(['id', 'scope', 'grain', 'start_date', 'end_date', 'initial', 'status', 'error_code', 'completed_at', 'row_count', 'processed_rows'])
+            ->map(fn ($request) => $this->status($request))->all();
     }
 
     public function status(object $request): array

@@ -268,7 +268,7 @@ class ConnectionController extends Controller
 
         return AdAccount::where('temporary', true)->orderBy('name')->get()->map(function ($account) {
             $requests = app(\App\Services\AuditMcp\TemporaryAuditRequests::class);
-            $windows = DB::table('temporary_audit_requests')->where('ad_account_id', $account->id)->orderByDesc('initial')->orderByDesc('id')->limit(50)->get()->map(fn ($row) => $requests->status($row))->all();
+            $windows = $requests->history($account->id, 50);
             $initial = collect($windows)->where('initial', true);
             return $account->toArray() + ['windows' => $windows, 'initial_status' => $initial->count() === 2 && $initial->every(fn ($row) => $row['status'] === 'complete') ? 'ready' : ($initial->contains('status', 'failed') ? 'failed' : 'collecting'), 'initial_complete' => $initial->where('status', 'complete')->count()];
         });

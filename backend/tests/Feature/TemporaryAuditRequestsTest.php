@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Jobs\CollectTemporaryAuditRequest;
 use App\Models\AdAccount;
 use App\Models\PlatformConnection;
+use App\Models\User;
+use App\Services\AuditMcp\AuditEvidenceService;
 use App\Services\AuditMcp\TemporaryAuditEvidence;
 use App\Services\AuditMcp\TemporaryAuditProvider;
 use App\Services\AuditMcp\TemporaryAuditRequests;
@@ -17,6 +19,36 @@ use Tests\TestCase;
 class TemporaryAuditRequestsTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_account_listings_select_status_without_large_evidence_payloads(): void
+    {
+        $admin = User::factory()->create(['role' => 'admin']);
+        $connection = PlatformConnection::create(['platform' => 'google', 'scope' => 'agency', 'name' => 'Agency', 'credentials' => ['refresh_token' => 'test'], 'status' => 'healthy']);
+        $account = AdAccount::create(['temporary' => true, 'platform_connection_id' => $connection->id, 'platform' => 'google', 'external_id' => '12345678', 'name' => 'Google Prospect', 'timezone' => 'UTC', 'currency' => 'INR', 'status' => 'active']);
+        $requests = app(TemporaryAuditRequests::class);
+        $initial = $requests->initialize($account);
+        $year = $requests->request($account, 'campaign', 'month', ['2025-12-22', '2026-12-21']);
+        DB::table('temporary_audit_requests')->where('ad_account_id', $account->id)->update(['status' => 'complete', 'completed_at' => now(), 'rows' => json_encode([['payload' => str_repeat('x', 1024 * 1024)]]), 'row_count' => 1]);
+
+        DB::enableQueryLog();
+        try {
+            $this->actingAs($admin)->getJson('/api/temporary-audit-accounts')->assertOk()
+                ->assertJsonPath('0.initial_status', 'ready')->assertJsonPath('0.initial_complete', 2)
+                ->assertJsonPath('0.windows.0.id', $initial[1]->id)->assertJsonPath('0.windows.2.id', $year->id)
+                ->assertJsonPath('0.windows.2.row_count', 1);
+            $scopes = app(AuditEvidenceService::class)->scopes($admin, ['platform' => 'google']);
+            $this->assertSame($year->id, $scopes['rows'][0]['collection_requests'][2]['id']);
+
+            $queries = collect(DB::getQueryLog())->pluck('query')->filter(fn ($sql) => str_contains($sql, 'temporary_audit_requests') && str_starts_with(strtolower($sql), 'select'));
+            $this->assertCount(2, $queries);
+            foreach ($queries as $sql) {
+                $this->assertStringNotContainsString('*', $sql);
+                $this->assertDoesNotMatchRegularExpression('/["`]rows["`]/i', $sql);
+            }
+        } finally {
+            DB::disableQueryLog();
+        }
+    }
 
     public function test_google_initial_requests_use_only_two_scopes(): void
     {
