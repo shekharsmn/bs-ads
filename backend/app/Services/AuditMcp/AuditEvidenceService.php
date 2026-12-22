@@ -69,6 +69,7 @@ class AuditEvidenceService
             'provider_campaign_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
             'provider_ad_group_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
             'provider_asset_group_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
+            'provider_audience_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
             'pixel_id' => 'sometimes|string|regex:/^[0-9]{1,32}$/',
             'campaign_id' => 'sometimes|integer|min:1', 'business_context' => 'sometimes|array:objective,target_cpa,target_cpl,target_roas,aov,qualified_leads,actual_sales,persona',
             'business_context.objective' => 'sometimes|string|max:300', 'business_context.persona' => 'sometimes|string|max:500',
@@ -419,7 +420,11 @@ class AuditEvidenceService
             'campaign' => $data['provider_campaign_id'] ?? null,
             'ad_group' => $data['provider_ad_group_id'] ?? null,
             'asset_group' => $data['provider_asset_group_id'] ?? null,
+            'audience' => $data['provider_audience_id'] ?? null,
         ]);
+        if (isset($filters['audience']) && $report !== 'audience_definitions') {
+            throw ValidationException::withMessages(['provider_audience_id' => 'Use this filter with the audience_definitions report.']);
+        }
         if (isset($data['campaign_id'])) {
             if ($data['scope'] !== 'account') {
                 throw ValidationException::withMessages(['campaign_id' => 'Campaign filters require account scope.']);

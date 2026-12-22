@@ -5,6 +5,7 @@ namespace App\Services\AuditMcp;
 use App\Models\AdAccount;
 use App\Services\GoogleAdsClientFactory;
 use App\Services\GoogleFetchService;
+use Google\ApiCore\ApiException;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Validation\ValidationException;
@@ -43,7 +44,7 @@ class GoogleAuditReports
             'ad_group_settings' => self::settings('ad_group', 'campaign.id, ad_group.id, ad_group.name, ad_group.status, ad_group.type, ad_group.primary_status, ad_group.primary_status_reasons, ad_group.target_cpa_micros, ad_group.target_roas, ad_group.effective_target_cpa_micros, ad_group.effective_target_roas, ad_group.optimized_targeting_enabled, ad_group.targeting_setting.target_restrictions', adGroup: true),
             'ad_group_criteria' => self::settings('ad_group_criterion', 'campaign.id, ad_group.id, ad_group_criterion.criterion_id, ad_group_criterion.type, ad_group_criterion.status, ad_group_criterion.negative, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group_criterion.user_list.user_list, ad_group_criterion.user_interest.user_interest_category, ad_group_criterion.age_range.type, ad_group_criterion.gender.type, ad_group_criterion.placement.url', adGroup: true),
             'ad_group_audiences' => self::settings('ad_group_criterion', 'campaign.id, ad_group.id, ad_group_criterion.criterion_id, ad_group_criterion.negative, ad_group_criterion.audience.audience, ad_group_criterion.custom_audience.custom_audience, ad_group_criterion.combined_audience.combined_audience', adGroup: true),
-            'audience_definitions' => self::settings('audience', 'audience.id, audience.name, audience.status, audience.scope, audience.asset_group, audience.dimensions, audience.exclusion_dimension', campaign: false),
+            'audience_definitions' => self::settings('audience', 'audience.resource_name, audience.id, audience.name, audience.description, audience.status, audience.scope, audience.asset_group, audience.dimensions, audience.exclusion_dimension', campaign: false) + ['audience' => true],
             'custom_audiences' => self::settings('custom_audience', 'custom_audience.id, custom_audience.name, custom_audience.status, custom_audience.type, custom_audience.members', campaign: false),
             'user_lists' => self::settings('user_list', 'user_list.id, user_list.name, user_list.type, user_list.membership_status, user_list.membership_life_span, user_list.size_for_search, user_list.size_for_display, user_list.eligible_for_search, user_list.eligible_for_display', campaign: false),
             'lookalike_lists' => self::settings('user_list', 'user_list.id, user_list.name, user_list.lookalike_user_list.seed_user_list_ids, user_list.lookalike_user_list.expansion_level, user_list.lookalike_user_list.country_codes', $demandGen, campaign: false),
@@ -88,8 +89,8 @@ class GoogleAuditReports
             'ai_max_search_terms' => self::performance('ai_max_search_term_ad_combination_view', 'campaign.id, ad_group.id, ai_max_search_term_ad_combination_view.search_term, ai_max_search_term_ad_combination_view.landing_page, ai_max_search_term_ad_combination_view.headline', $metrics, $search, adGroup: true),
             'pmax_asset_groups' => self::settings('asset_group', 'campaign.id, asset_group.id, asset_group.name, asset_group.status, asset_group.primary_status, asset_group.primary_status_reasons, asset_group.ad_strength, asset_group.final_urls, asset_group.final_mobile_urls, asset_group.path1, asset_group.path2', $pmax, assetGroup: true),
             'pmax_asset_coverage' => self::settings('asset_group', 'campaign.id, asset_group.id, asset_group.asset_coverage.ad_strength_action_items', $pmax, assetGroup: true),
-            'pmax_search_themes' => self::settings('asset_group_signal', 'campaign.id, asset_group.id, asset_group_signal.resource_name, asset_group_signal.asset_group, asset_group_signal.search_theme.text, asset_group_signal.approval_status, asset_group_signal.disapproval_reasons', $pmax, ['asset_group_signal.search_theme.text IS NOT NULL'], assetGroup: true),
-            'pmax_audience_signals' => self::settings('asset_group_signal', 'campaign.id, asset_group.id, asset_group_signal.resource_name, asset_group_signal.asset_group, asset_group_signal.audience.audience', $pmax, ['asset_group_signal.audience.audience IS NOT NULL'], assetGroup: true),
+            'pmax_search_themes' => self::settings('asset_group_signal', 'campaign.id, campaign.name, campaign.status, asset_group.id, asset_group.name, asset_group.status, asset_group_signal.resource_name, asset_group_signal.asset_group, asset_group_signal.search_theme.text, asset_group_signal.approval_status, asset_group_signal.disapproval_reasons', $pmax, ['asset_group_signal.search_theme.text IS NOT NULL'], assetGroup: true),
+            'pmax_audience_signals' => self::settings('asset_group_signal', 'campaign.id, campaign.name, campaign.status, asset_group.id, asset_group.name, asset_group.status, asset_group_signal.resource_name, asset_group_signal.asset_group, asset_group_signal.audience.audience', $pmax, ['asset_group_signal.audience.audience IS NOT NULL'], assetGroup: true),
             'pmax_asset_group_performance' => self::performance('asset_group', 'campaign.id, asset_group.id', $metrics, $pmax, assetGroup: true),
             'pmax_asset_group_channels' => self::performance('asset_group', 'campaign.id, asset_group.id, segments.ad_network_type', $metrics, $pmax, assetGroup: true, order: 'asset_group.resource_name, segments.ad_network_type'),
             'pmax_asset_group_assets' => self::settings('asset_group_asset', 'asset_group_asset.asset_group, asset_group_asset.asset, asset_group_asset.field_type, asset_group_asset.status, asset_group_asset.primary_status, asset_group_asset.primary_status_reasons', $pmax, assetGroup: true),
@@ -177,6 +178,12 @@ class GoogleAuditReports
             $nextOffset = $state['offset'] + count($rows);
             $more = $nextOffset < count($page['rows']) || $page['provider_next_token'] !== '';
             $result = ['report' => $name, 'resource' => $definition['resource'], 'kind' => isset($definition['period_metrics']) ? 'performance' : 'settings', 'status' => $more ? 'partial' : ($rows || $state['offset'] || $state['token'] ? 'observed' : 'empty'), 'rows' => $rows, 'returned_rows' => count($rows), 'has_more_rows' => $more, 'as_of' => $page['as_of'], 'applied_filters' => $this->appliedFilters($definition, $filters)];
+            if ($name === 'pmax_audience_signals' && $rows) {
+                $result['audience_definitions'] = $this->linkedAudienceDefinitions($account, $fetch, $rows, $catalog['audience_definitions']);
+                if ($result['audience_definitions']['status'] === 'partial') {
+                    $state['outcomes'][$name] = 'partial';
+                }
+            }
             if ($name === 'change_history') {
                 $result['coverage_note'] = 'Google retains change events for 30 days and limits each query to 10,000 events.';
                 $result['effective_start'] = max($range[0], now()->subDays(29)->toDateString());
@@ -196,7 +203,7 @@ class GoogleAuditReports
                 $state['token'] = $page['provider_next_token'];
                 $state['offset'] = 0;
             } else {
-                $state['outcomes'][$name] = $result['status'];
+                $state['outcomes'][$name] = ($state['outcomes'][$name] ?? null) === 'partial' ? 'partial' : $result['status'];
                 $this->advance($state);
             }
         } catch (Throwable $error) {
@@ -205,6 +212,10 @@ class GoogleAuditReports
             }
             $name = $state['reports'][$state['index']];
             $result = ['report' => $name, 'status' => 'unavailable', 'reason' => 'Google rejected the report, pagination expired, or the request timed out. Check field support and account permissions.', 'rows' => [], 'has_more_rows' => false, 'error_type' => class_basename($error)];
+            if ($error instanceof ApiException) {
+                $result['provider_status'] = $error->getStatus();
+            }
+            $result['recovery'] = 'Retry this report using category google_report. For campaign-specific evidence, pass the native provider_campaign_id or provider_asset_group_id when supported.';
             $state['outcomes'][$name] = 'unavailable';
             $this->advance($state);
         }
@@ -273,10 +284,48 @@ class GoogleAuditReports
 
     private function page(AdAccount $account, GoogleFetchService $fetch, string $query, string $token): array
     {
-        $load = fn () => $fetch->fetchAuditPage($query, $token) + ['as_of' => now()->toIso8601String()];
+        $load = function () use ($fetch, $query, $token) {
+            try {
+                $page = $fetch->fetchAuditPage($query, $token);
+            } catch (ApiException $error) {
+                if (! in_array($error->getStatus(), ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'ABORTED'], true)) {
+                    throw $error;
+                }
+                $page = $fetch->fetchAuditPage($query, $token);
+            }
+
+            return $page + ['as_of' => now()->toIso8601String()];
+        };
         $key = 'audit-mcp:google-page:'.hash('sha256', json_encode([$account->id, $account->platform_connection_id, $account->external_id, $query, $token]));
 
         return $account->temporary ? $load() : Cache::remember($key, now()->addMinutes(15), $load);
+    }
+
+    private function linkedAudienceDefinitions(AdAccount $account, GoogleFetchService $fetch, array $rows, array $definition): array
+    {
+        $references = array_values(array_unique(array_filter(array_map(fn ($row) => data_get($row, 'assetGroupSignal.audience.audience'), $rows), 'is_string')));
+        $definitions = [];
+        $providerStatus = null;
+        $customer = preg_replace('/\D/', '', $account->external_id);
+        $local = array_values(array_filter($references, fn ($reference) => is_string($reference) && preg_match('~^customers/'.preg_quote($customer, '~').'/audiences/[0-9]+$~D', $reference)));
+        if ($local !== []) {
+            try {
+                $query = 'SELECT '.$definition['fields'].' FROM audience WHERE audience.resource_name IN ('.implode(', ', array_map(fn ($reference) => "'$reference'", $local)).')';
+                $page = $this->page($account, $fetch, $query, '');
+                foreach ($page['rows'] as $row) {
+                    $audience = $row['audience'] ?? [];
+                    if (in_array($audience['resourceName'] ?? null, $local, true)) {
+                        $definitions[$audience['resourceName']] = $audience;
+                    }
+                }
+            } catch (Throwable $error) {
+                // Keep the observed signal links even when their definitions are unavailable.
+                $providerStatus = $error instanceof ApiException ? $error->getStatus() : class_basename($error);
+            }
+        }
+        $missing = array_values(array_diff($references, array_keys($definitions)));
+
+        return ['status' => $missing ? 'partial' : 'observed', 'rows' => array_values($definitions), 'unresolved_resource_names' => $missing, 'provider_status' => $providerStatus, 'recovery' => $missing ? 'Request audience_definitions with provider_audience_id for each unresolved audience owned by this account.' : null];
     }
 
     private function decodeCursor(string $cursor, string $signature): array

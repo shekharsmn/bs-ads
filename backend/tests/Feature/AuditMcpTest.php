@@ -130,6 +130,45 @@ class AuditMcpTest extends TestCase
         $this->assertNotNull($result['next_cursor']);
     }
 
+    public function test_pmax_signals_retry_and_resolve_only_the_returned_audience_references(): void
+    {
+        config(['audit_mcp.provider_reads' => true]);
+        $client = Client::create(['name' => 'Imagine', 'slug' => 'imagine']);
+        $account = $this->account($client, 'google', '456');
+        $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
+        $signalQuery = fn ($query, $token) => str_contains($query, 'FROM asset_group_signal') && str_contains($query, 'campaign.id = 42') && str_contains($query, 'asset_group.status') && $token === '';
+        $fetch->shouldReceive('fetchAuditPage')->withArgs($signalQuery)->once()->andThrow(new \Google\ApiCore\ApiException('private provider details', 14, 'UNAVAILABLE'));
+        $fetch->shouldReceive('fetchAuditPage')->withArgs($signalQuery)->once()->andReturn(['rows' => [
+            ['assetGroupSignal' => ['audience' => ['audience' => 'customers/456/audiences/101']]],
+            ['assetGroupSignal' => ['audience' => ['audience' => 'customers/456/audiences/102']]],
+        ], 'provider_next_token' => '']);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, "FROM audience WHERE audience.resource_name IN ('customers/456/audiences/101', 'customers/456/audiences/102')") && $token === '')->once()->andReturn(['rows' => [
+            ['audience' => ['resourceName' => 'customers/456/audiences/101', 'id' => '101', 'dimensions' => [['gender' => ['genders' => ['MALE']]]]]],
+        ], 'provider_next_token' => '']);
+        $service = $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
+        $result = $service->read($account, ['2026-12-01', '2026-12-19'], 50, 'pmax_audience_signals', null, ['campaign' => '42']);
+        $this->assertSame('observed', $result['data']['status']);
+        $this->assertSame(2, $result['data']['returned_rows']);
+        $this->assertSame('101', $result['data']['audience_definitions']['rows'][0]['id']);
+        $this->assertSame(['customers/456/audiences/102'], $result['data']['audience_definitions']['unresolved_resource_names']);
+        $this->assertSame('partial', $result['report_outcomes']['pmax_audience_signals']);
+        $this->assertStringNotContainsString('private provider details', json_encode($result));
+    }
+
+    public function test_google_audience_definition_can_be_looked_up_by_id(): void
+    {
+        config(['audit_mcp.provider_reads' => true]);
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Google', 'slug' => 'google']);
+        $account = $this->account($client, 'google', '456');
+        $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM audience WHERE audience.id = 101') && $token === '')->once()->andReturn(['rows' => [['audience' => ['id' => '101']]], 'provider_next_token' => '']);
+        $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
+        $token = $this->authorizeUser($user);
+        $args = ['scope' => 'account', 'scope_id' => $account->id, 'category' => 'google_report', 'report' => 'audience_definitions', 'provider_audience_id' => '101'];
+        $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $args])->assertJsonPath('result.structuredContent.data.rows.0.audience.id', '101')->assertJsonPath('result.structuredContent.data.applied_filters.audience', '101');
+    }
+
     public function test_client_comprehensive_google_audit_continues_across_google_accounts(): void
     {
         $user = User::factory()->create(['role' => 'admin']);
