@@ -62,9 +62,11 @@ class AuditEvidenceService
             'status' => 'sometimes|string|max:40', 'objective' => 'sometimes|string|max:80', 'media_type' => 'sometimes|in:image,video,carousel,text',
             'sort' => 'sometimes|in:spend,conversions,leads,purchases,conversion_value', 'cursor' => 'sometimes|integer|min:0', 'limit' => 'sometimes|integer|min:1|max:100',
             'shortlist' => 'sometimes|boolean',
-            'category' => 'sometimes|in:delivery,audience,placement,device,geo,search_terms,keywords,negatives,conversion_actions,pixel_health,change_history,creative_video,history,comprehensive,google_report,period_reach',
+            'category' => 'sometimes|in:delivery,audience,placement,device,geo,search_terms,keywords,negatives,conversion_actions,pixel_health,change_history,creative_video,history,comprehensive,google_report,period_reach,batch',
             'reach_level' => 'sometimes|in:account,campaign,ad_group,ad',
             'report' => 'sometimes|string|in:'.implode(',', array_keys(GoogleAuditReports::reports())),
+            'report_names' => 'sometimes|array|min:1|max:6',
+            'report_names.*' => 'required|string|distinct|max:100',
             'diagnostic_cursor' => 'sometimes|string|max:60000',
             'provider_campaign_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
             'provider_ad_group_id' => 'sometimes|string|regex:/^[0-9]{1,20}$/',
@@ -386,6 +388,20 @@ class AuditEvidenceService
 
     private function diagnostics(AdAccount $account, array $range, array $data): array
     {
+        if (($data['category'] ?? '') === 'batch') {
+            return $this->diagnosticBatch($account, $range, $data);
+        }
+        if ($account->platform->value === 'google') {
+            $reports = match ($data['category'] ?? '') {
+                'placement' => ['placements', 'placement_groups', 'pmax_placements', 'campaign_channels'],
+                'audience' => ['ad_group_audiences', 'pmax_audience_signals', 'audience_definitions', 'audience_performance'],
+                'creative_video' => ['video_engagement'],
+                default => [],
+            };
+            if ($reports !== []) {
+                return $this->diagnosticBatch($account, $range, array_replace($data, ['category' => 'batch', 'report_names' => $reports]));
+            }
+        }
         if (($data['category'] ?? '') === 'period_reach') {
             $level = $data['reach_level'] ?? 'account';
             $ids = $data['entity_ids'] ?? [];
@@ -404,6 +420,30 @@ class AuditEvidenceService
         $campaign = isset($data['campaign_id']) ? $account->campaigns()->findOrFail($data['campaign_id']) : null;
 
         return $this->providers->read($account, $data['category'] ?? 'delivery', $range, (int) ($data['limit'] ?? 50), $campaign?->external_id, $data['pixel_id'] ?? null);
+    }
+
+    private function diagnosticBatch(AdAccount $account, array $range, array $data): array
+    {
+        $names = $data['report_names'] ?? [];
+        $google = $account->platform->value === 'google';
+        $allowed = $google ? array_keys(GoogleAuditReports::reports()) : ['delivery', 'audience', 'placement', 'device', 'geo', 'conversion_actions', 'creative_video', 'history', 'period_reach', 'pixel_health'];
+        if (! $names || array_diff($names, $allowed) || isset($data['diagnostic_cursor'])) {
+            throw ValidationException::withMessages(['report_names' => 'Choose up to six report names for this account platform. Use individual report calls for continuation cursors.']);
+        }
+        $started = microtime(true);
+        $results = [];
+        // Keep one tool response small enough for both MCP clients. Each report retains its own cursor.
+        $limit = min((int) ($data['limit'] ?? 20), intdiv(100, count($names)));
+        foreach ($names as $name) {
+            $input = array_replace($data, ['limit' => $limit, 'category' => $google ? 'google_report' : $name, 'report' => $name]);
+            $results[$name] = $google ? $this->googleDiagnostics(collect([$account]), $range, $input) : $this->diagnostics($account, $range, $input);
+            if (microtime(true) - $started >= 12) {
+                break;
+            }
+        }
+        $remaining = array_values(array_diff($names, array_keys($results)));
+
+        return ['status' => $remaining || collect($results)->contains(fn ($result) => in_array($result['status'] ?? '', ['partial', 'unavailable', 'unsupported'], true)) ? 'partial' : 'complete', 'reports' => $results, 'remaining_report_names' => $remaining, 'note' => 'Continue individual report next_cursor values with category google_report and that report name. Reuse category batch for remaining_report_names.'];
     }
 
     private function googleDiagnostics(Collection $accounts, array $range, array $data): array

@@ -42,6 +42,8 @@ AUDIT_MCP_REDIRECT_URIS=https://chatgpt.com/connector_platform_oauth_redirect,ht
 
 Replace the example callback with the full URI from your Gemini authorization request. Do not allow an entire callback domain or wildcard. Rebuild Laravel's configuration cache after changing the deployed environment, then start a new connection in Gemini. The authorization endpoint accepts opaque OAuth state values up to 4,096 characters and returns the same state to the registered callback. Verify consent, code exchange and tool discovery in Gemini before relying on the integration.
 
+Gemini controls tool confirmations. In Gemini, open **Customize > Connectors > SharkAds Account Audit > App actions** to review read-only actions and their permission preferences. When offered, **Allow for this chat** applies to the current thread. **Always allow** can be selected for individual read actions if desired. Gemini may still show a confirmation based on its safeguards. Refresh the connector's tool schema after server updates (Developer Mode > Tool Schemas > Sync schema). All diagnostic actions declare `readOnlyHint: true`; the paid creative analysis action remains separately confirmed. See [Gemini app permissions](https://support.google.com/gemini/answer/18766567) and [Gemini MCP safety annotations](https://developers.google.com/connected-apps/mcp/dev-mode).
+
 ## MCP tool contract
 
 ### Temporary prospect accounts
@@ -74,6 +76,10 @@ All evidence tools accept `scope` (`account` or `client`), `scope_id`, and paire
 ### Comprehensive Google Ads audits
 
 Start with the normal synced overview, then call `get_platform_diagnostics` with `category: comprehensive`, the same account or client scope, and the same date range. The service uses live campaign inventory to choose applicable native report families and retrieves bounded batches. Repeat the call with the returned `next_cursor` as `diagnostic_cursor` until it is null, preserving scope, dates and filters. This is part of the server's MCP initialization instructions so the auditor automatically retrieves the available evidence.
+
+For targeted diagnostics, use `category: batch` with `report_names` (up to six native Google report names or Meta diagnostic categories for one account). For example, `['pmax_search_themes', 'pmax_audience_signals', 'pmax_asset_performance', 'shopping_products']` for a selected PMax campaign. For Meta, use categories such as `['placement', 'audience', 'delivery']`. This groups several read actions into one MCP call. Each Google report returns its own continuation cursor when more records are available. Continue it using `category: google_report` with the original report name, dates and filters. `remaining_report_names` lists reports that could not start within the batch's time budget.
+
+Native Google diagnostics use the REST Search endpoint with Google Ads' fixed pages of up to 10,000 rows. The server returns and caches only the requested slice, avoids large protobuf allocations in web workers, and preserves the native page token and offset. Search-term matched-keyword detail, placement group detail and Merchant Center feed/country breakdowns are separate reports so unsupported optional dimensions cannot block the main evidence. The core product, placement and search-term reports can fall back to their supported essential fields if Google rejects the full query, and report the omitted fields and safe Google error codes.
 
 | Area | Native evidence |
 | --- | --- |

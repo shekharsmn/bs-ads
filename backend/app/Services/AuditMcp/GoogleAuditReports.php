@@ -78,7 +78,8 @@ class GoogleAuditReports
             'search_keywords' => self::settings('ad_group_criterion', 'campaign.id, ad_group.id, ad_group_criterion.criterion_id, ad_group_criterion.status, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group_criterion.quality_info.quality_score, ad_group_criterion.quality_info.creative_quality_score, ad_group_criterion.quality_info.post_click_quality_score, ad_group_criterion.quality_info.search_predicted_ctr', $search, ['ad_group_criterion.type = KEYWORD', 'ad_group_criterion.negative = FALSE'], adGroup: true),
             'search_keyword_performance' => self::performance('keyword_view', 'campaign.id, ad_group.id, ad_group_criterion.criterion_id, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type', $metrics, $search, adGroup: true),
             'historical_quality_score' => self::performance('keyword_view', 'campaign.id, ad_group.id, ad_group_criterion.criterion_id, segments.date', 'metrics.historical_quality_score, metrics.historical_creative_quality_score, metrics.historical_landing_page_quality_score, metrics.historical_search_predicted_ctr', $search, adGroup: true, order: 'keyword_view.resource_name, segments.date'),
-            'search_terms' => self::performance('search_term_view', 'campaign.id, ad_group.id, search_term_view.search_term, search_term_view.status, segments.search_term_match_type, segments.keyword.info.text, segments.keyword.info.match_type', $metrics, $search, adGroup: true, order: 'search_term_view.resource_name, segments.search_term_match_type, segments.keyword.info.text, segments.keyword.info.match_type'),
+            'search_terms' => self::performance('search_term_view', 'campaign.id, ad_group.id, search_term_view.search_term, search_term_view.status, segments.search_term_match_type', $metrics, $search, adGroup: true) + ['fallback_fields' => 'campaign.id, ad_group.id, search_term_view.search_term, '.$metrics],
+            'search_term_keywords' => self::performance('search_term_view', 'campaign.id, ad_group.id, search_term_view.search_term, segments.keyword.info.text, segments.keyword.info.match_type', $metrics, $search, adGroup: true),
             'search_match_sources' => self::performance('search_term_view', 'campaign.id, ad_group.id, search_term_view.search_term, segments.search_term_match_source', $metrics, $search, adGroup: true),
             'rsa_assets' => self::settings('ad_group_ad', 'campaign.id, ad_group.id, ad_group_ad.ad.id, ad_group_ad.ad_strength, ad_group_ad.ad.responsive_search_ad.headlines, ad_group_ad.ad.responsive_search_ad.descriptions, ad_group_ad.ad.responsive_search_ad.path1, ad_group_ad.ad.responsive_search_ad.path2', $search, ['ad_group_ad.ad.type = RESPONSIVE_SEARCH_AD'], adGroup: true),
             'shared_negative_lists' => self::settings('shared_set', 'shared_set.id, shared_set.name, shared_set.type, shared_set.status', campaign: false),
@@ -109,8 +110,11 @@ class GoogleAuditReports
             'demand_gen_creatives' => self::settings('ad_group_ad', 'campaign.id, ad_group.id, ad_group_ad.ad.id, ad_group_ad.ad.demand_gen_multi_asset_ad.marketing_images, ad_group_ad.ad.demand_gen_multi_asset_ad.square_marketing_images, ad_group_ad.ad.demand_gen_multi_asset_ad.portrait_marketing_images, ad_group_ad.ad.demand_gen_multi_asset_ad.logo_images, ad_group_ad.ad.demand_gen_multi_asset_ad.headlines, ad_group_ad.ad.demand_gen_multi_asset_ad.descriptions, ad_group_ad.ad.demand_gen_multi_asset_ad.business_name, ad_group_ad.ad.demand_gen_multi_asset_ad.call_to_action_text, ad_group_ad.ad.demand_gen_carousel_ad.headline, ad_group_ad.ad.demand_gen_carousel_ad.description, ad_group_ad.ad.demand_gen_carousel_ad.carousel_cards, ad_group_ad.ad.demand_gen_video_responsive_ad.headlines, ad_group_ad.ad.demand_gen_video_responsive_ad.long_headlines, ad_group_ad.ad.demand_gen_video_responsive_ad.descriptions, ad_group_ad.ad.demand_gen_video_responsive_ad.videos, ad_group_ad.ad.demand_gen_product_ad.headline, ad_group_ad.ad.demand_gen_product_ad.description', $demandGen, adGroup: true),
             'demand_gen_reach' => self::performance('campaign', 'campaign.id', 'metrics.unique_users, metrics.average_impression_frequency_per_user', $demandGen),
             'video_engagement' => self::performance('ad_group_ad', 'campaign.id, ad_group.id, ad_group_ad.ad.id', 'metrics.video_trueview_views, metrics.video_trueview_view_rate, metrics.video_quartile_p25_rate, metrics.video_quartile_p50_rate, metrics.video_quartile_p75_rate, metrics.video_quartile_p100_rate, metrics.engagements, metrics.interactions', ['DEMAND_GEN', 'VIDEO'], adGroup: true),
-            'placements' => self::performance('detail_placement_view', 'campaign.id, ad_group.id, detail_placement_view.placement, detail_placement_view.placement_type, detail_placement_view.display_name', $metrics, ['DEMAND_GEN', 'DISPLAY', 'VIDEO'], adGroup: true),
-            'shopping_products' => self::performance('shopping_performance_view', 'campaign.id, segments.product_item_id, segments.product_title, segments.product_brand, segments.product_merchant_id, segments.product_channel, segments.product_country, segments.product_feed_label', $metrics, $shopping, order: 'campaign.id, segments.product_merchant_id, segments.product_item_id, segments.product_feed_label, segments.product_country, segments.product_channel, segments.product_title, segments.product_brand'),
+            'placements' => self::performance('detail_placement_view', 'campaign.id, ad_group.id, detail_placement_view.placement, detail_placement_view.placement_type, detail_placement_view.display_name', $metrics, ['DEMAND_GEN', 'DISPLAY', 'VIDEO'], adGroup: true) + ['fallback_fields' => 'campaign.id, ad_group.id, detail_placement_view.placement, '.$metrics],
+            'placement_groups' => self::performance('group_placement_view', 'campaign.id, ad_group.id, group_placement_view.placement, group_placement_view.placement_type, group_placement_view.display_name', $metrics, ['DEMAND_GEN', 'DISPLAY', 'VIDEO'], adGroup: true),
+            'shopping_products' => self::performance('shopping_performance_view', 'campaign.id, segments.product_item_id, segments.product_title, segments.product_brand, segments.product_merchant_id', $metrics, $shopping) + ['fallback_fields' => 'campaign.id, segments.product_item_id, '.$metrics],
+            'shopping_product_feed_dimensions' => self::performance('shopping_performance_view', 'campaign.id, segments.product_item_id, segments.product_merchant_id, segments.product_channel, segments.product_feed_label', $metrics, $shopping),
+            'shopping_product_country' => self::performance('shopping_performance_view', 'campaign.id, segments.product_item_id, segments.product_merchant_id, segments.product_country', $metrics, $shopping),
             'shopping_settings' => self::settings('campaign', 'campaign.id, campaign.shopping_setting.merchant_id, campaign.shopping_setting.feed_label, campaign.shopping_setting.campaign_priority, campaign.shopping_setting.enable_local', $shopping),
             'shopping_product_status' => self::settings('shopping_product', 'shopping_product.merchant_center_id, shopping_product.item_id, shopping_product.title, shopping_product.brand, shopping_product.feed_label, shopping_product.availability, shopping_product.status, shopping_product.issues, shopping_product.price_micros, shopping_product.currency_code, shopping_product.product_type_level1, shopping_product.category_level1', $shopping, campaign: false),
             'shopping_listing_performance' => self::performance('product_group_view', 'campaign.id, ad_group.id, ad_group_criterion.criterion_id', $metrics, ['SHOPPING'], adGroup: true),
@@ -157,7 +161,7 @@ class GoogleAuditReports
         if ($report !== null && ! isset($catalog[$report])) {
             throw ValidationException::withMessages(['report' => 'Unknown Google audit report.']);
         }
-        $signature = hash('sha256', json_encode([$account->id, $account->platform_connection_id, $account->external_id, $range, $report, $filters]));
+        $signature = hash('sha256', json_encode(['native-rest-v2', $account->id, $account->platform_connection_id, $account->external_id, $range, $report, $filters]));
         $base = ['account_id' => $account->id, 'platform' => 'google', 'currency' => $account->currency, 'source' => 'google_ads_api_v23', 'period' => $range, 'cost_unit' => 'micros of account currency', 'note' => 'Settings are current. Metrics are native Google attribution; do not sum overlapping asset or audience rows.'];
         $state = $cursor ? $this->decodeCursor($cursor, $signature) : null;
         if (! config('audit_mcp.provider_reads') || ! $account->connection) {
@@ -172,12 +176,31 @@ class GoogleAuditReports
             }
             $name = $state['reports'][$state['index']];
             $definition = $catalog[$name];
-            $query = $this->query($definition, $range, $filters);
-            $page = $query === null ? ['rows' => [], 'provider_next_token' => '', 'as_of' => now()->toIso8601String()] : $this->page($account, $fetch, $query, $state['token']);
-            $rows = array_slice($page['rows'], $state['offset'], $limit);
+            $query = $this->query($definition, $range, $filters, (bool) ($state['fallback'] ?? false));
+            try {
+                $page = $query === null ? ['rows' => [], 'page_rows' => 0, 'provider_next_token' => '', 'as_of' => now()->toIso8601String()] : $this->page($account, $fetch, $query, $state['token'], $state['offset'], $limit);
+            } catch (ApiException $error) {
+                if ($error->getStatus() !== 'INVALID_ARGUMENT' || ! isset($definition['fallback_fields']) || ! empty($state['fallback']) || $state['offset'] || $state['token']) {
+                    throw $error;
+                }
+                $state['fallback'] = true;
+                $state['fallback_codes'] = $error instanceof GoogleAuditQueryException ? $error->providerErrorCodes : [];
+                $query = $this->query($definition, $range, $filters, true);
+                $page = $this->page($account, $fetch, $query, '', 0, $limit);
+            }
+            $rows = $page['rows'];
             $nextOffset = $state['offset'] + count($rows);
-            $more = $nextOffset < count($page['rows']) || $page['provider_next_token'] !== '';
+            $more = $nextOffset < $page['page_rows'] || $page['provider_next_token'] !== '';
             $result = ['report' => $name, 'resource' => $definition['resource'], 'kind' => isset($definition['period_metrics']) ? 'performance' : 'settings', 'status' => $more ? 'partial' : ($rows || $state['offset'] || $state['token'] ? 'observed' : 'empty'), 'rows' => $rows, 'returned_rows' => count($rows), 'has_more_rows' => $more, 'as_of' => $page['as_of'], 'applied_filters' => $this->appliedFilters($definition, $filters)];
+            if (! empty($state['fallback'])) {
+                $result['coverage_note'] = 'Google rejected the full field combination. The rows contain the supported core report at the listed grain.';
+                $result['omitted_fields'] = array_values(array_diff(explode(', ', $definition['fields']), explode(', ', $definition['fallback_fields'])));
+                $result['provider_error_codes'] = $state['fallback_codes'] ?? [];
+                if ($definition['resource'] === 'shopping_performance_view') {
+                    $result['coverage_note'] .= ' The fallback includes all product-bearing campaign types within the selected account or campaign.';
+                }
+                $result['status'] = 'partial';
+            }
             if ($name === 'pmax_audience_signals' && $rows) {
                 $result['audience_definitions'] = $this->linkedAudienceDefinitions($account, $fetch, $rows, $catalog['audience_definitions']);
                 if ($result['audience_definitions']['status'] === 'partial') {
@@ -189,7 +212,7 @@ class GoogleAuditReports
                 $result['effective_start'] = max($range[0], now()->subDays(29)->toDateString());
                 if ($query === null) {
                     $result['status'] = 'unavailable';
-                } elseif (! $more && ($range[0] < $result['effective_start'] || count($page['rows']) >= 10000)) {
+                } elseif (! $more && ($range[0] < $result['effective_start'] || $page['page_rows'] >= 10000)) {
                     $result['status'] = 'partial';
                 }
             }
@@ -197,7 +220,7 @@ class GoogleAuditReports
                 $result['coverage_note'] = 'Performance Max channel reporting is only available from June 1, 2025.';
             }
 
-            if ($nextOffset < count($page['rows'])) {
+            if ($nextOffset < $page['page_rows']) {
                 $state['offset'] = $nextOffset;
             } elseif ($page['provider_next_token'] !== '') {
                 $state['token'] = $page['provider_next_token'];
@@ -214,6 +237,9 @@ class GoogleAuditReports
             $result = ['report' => $name, 'status' => 'unavailable', 'reason' => 'Google rejected the report, pagination expired, or the request timed out. Check field support and account permissions.', 'rows' => [], 'has_more_rows' => false, 'error_type' => class_basename($error)];
             if ($error instanceof ApiException) {
                 $result['provider_status'] = $error->getStatus();
+            }
+            if ($error instanceof GoogleAuditQueryException) {
+                $result['provider_error_codes'] = $error->providerErrorCodes;
             }
             $result['recovery'] = 'Retry this report using category google_report. For campaign-specific evidence, pass the native provider_campaign_id or provider_asset_group_id when supported.';
             $state['outcomes'][$name] = 'unavailable';
@@ -239,9 +265,9 @@ class GoogleAuditReports
     {
         try {
             $query = 'SELECT campaign.id, campaign.advertising_channel_type FROM campaign'.(isset($filters['campaign']) ? ' WHERE campaign.id = '.$filters['campaign'] : '');
-            $page = $this->page($account, $fetch, $query, '');
+            $page = $this->page($account, $fetch, $query, '', 0, 1000);
             $types = array_unique(array_filter(array_column(array_column($page['rows'], 'campaign'), 'advertisingChannelType')));
-            if ($page['provider_next_token'] === '' && $types !== []) {
+            if ($page['provider_next_token'] === '' && $page['page_rows'] === count($page['rows']) && $types !== []) {
                 return array_keys(array_filter($catalog, fn ($definition) => $definition['types'] === [] || array_intersect($types, $definition['types']) !== []));
             }
         } catch (Throwable) {
@@ -251,7 +277,7 @@ class GoogleAuditReports
         return array_keys($catalog);
     }
 
-    private function query(array $definition, array $range, array $filters): ?string
+    private function query(array $definition, array $range, array $filters, bool $fallback = false): ?string
     {
         $conditions = $definition['conditions'];
         if ($definition['resource'] === 'change_event') {
@@ -264,7 +290,7 @@ class GoogleAuditReports
         if (isset($definition['period_metrics'])) {
             $conditions[] = "segments.date BETWEEN '{$range[0]}' AND '{$range[1]}'";
         }
-        if ($definition['campaign'] && $definition['types'] !== []) {
+        if ($definition['campaign'] && $definition['types'] !== [] && ! ($fallback && $definition['resource'] === 'shopping_performance_view')) {
             $conditions[] = 'campaign.advertising_channel_type IN ('.implode(', ', $definition['types']).')';
         }
         foreach ($this->appliedFilters($definition, $filters) as $entity => $id) {
@@ -272,9 +298,9 @@ class GoogleAuditReports
         }
 
         // Many resource_name fields are not sortable. Google Search page tokens preserve the provider order.
-        $order = array_filter(explode(', ', $definition['order'] ?? ''), fn ($field) => $field !== '' && ! str_ends_with($field, '.resource_name'));
+        $order = $fallback ? [] : array_filter(explode(', ', $definition['order'] ?? ''), fn ($field) => $field !== '' && ! str_ends_with($field, '.resource_name'));
 
-        return 'SELECT '.$definition['fields'].' FROM '.$definition['resource'].($conditions ? ' WHERE '.implode(' AND ', $conditions) : '').($order ? ' ORDER BY '.implode(', ', $order) : '').($definition['resource'] === 'change_event' ? ' LIMIT 10000' : '');
+        return 'SELECT '.($fallback ? $definition['fallback_fields'] : $definition['fields']).' FROM '.$definition['resource'].($conditions ? ' WHERE '.implode(' AND ', $conditions) : '').($order ? ' ORDER BY '.implode(', ', $order) : '').($definition['resource'] === 'change_event' ? ' LIMIT 10000' : '');
     }
 
     private function appliedFilters(array $definition, array $filters): array
@@ -282,21 +308,21 @@ class GoogleAuditReports
         return array_filter($filters, fn ($value, $entity) => ($definition[$entity] ?? false) && preg_match('/^[0-9]+$/D', (string) $value), ARRAY_FILTER_USE_BOTH);
     }
 
-    private function page(AdAccount $account, GoogleFetchService $fetch, string $query, string $token): array
+    private function page(AdAccount $account, GoogleFetchService $fetch, string $query, string $token, int $offset = 0, int $limit = 100): array
     {
-        $load = function () use ($fetch, $query, $token) {
+        $load = function () use ($fetch, $query, $token, $offset, $limit) {
             try {
-                $page = $fetch->fetchAuditPage($query, $token);
+                $page = $fetch->fetchAuditPage($query, $token, $offset, $limit);
             } catch (ApiException $error) {
-                if (! in_array($error->getStatus(), ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'ABORTED'], true)) {
+                if (! in_array($error->getStatus(), ['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'ABORTED', 'UNAUTHENTICATED'], true)) {
                     throw $error;
                 }
-                $page = $fetch->fetchAuditPage($query, $token);
+                $page = $fetch->fetchAuditPage($query, $token, $offset, $limit);
             }
 
             return $page + ['as_of' => now()->toIso8601String()];
         };
-        $key = 'audit-mcp:google-page:'.hash('sha256', json_encode([$account->id, $account->platform_connection_id, $account->external_id, $query, $token]));
+        $key = 'audit-mcp:google-page-slice:'.hash('sha256', json_encode([$account->id, $account->platform_connection_id, $account->external_id, $query, $token, $offset, $limit]));
 
         return $account->temporary ? $load() : Cache::remember($key, now()->addMinutes(15), $load);
     }
@@ -346,5 +372,6 @@ class GoogleAuditReports
         $state['index']++;
         $state['token'] = '';
         $state['offset'] = 0;
+        unset($state['fallback'], $state['fallback_codes']);
     }
 }

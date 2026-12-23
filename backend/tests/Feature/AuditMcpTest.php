@@ -109,8 +109,10 @@ class AuditMcpTest extends TestCase
         $account = $this->account($client, 'google', '456');
         $other = $this->account($client, 'google', '789');
         $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
-        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM asset_group_signal') && str_contains($query, 'asset_group_signal.search_theme.text') && str_contains($query, 'asset_group.id = 42') && $token === '')->once()->andReturn(['rows' => [['theme' => 'one'], ['theme' => 'two'], ['theme' => 'three']], 'provider_next_token' => 'next-google-page']);
-        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM asset_group_signal') && $token === 'next-google-page')->once()->andReturn(['rows' => [['theme' => 'four']], 'provider_next_token' => '']);
+        $matches = fn ($query) => str_contains($query, 'FROM asset_group_signal') && str_contains($query, 'asset_group_signal.search_theme.text') && str_contains($query, 'asset_group.id = 42');
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token, $offset, $limit) => $matches($query) && $token === '' && $offset === 0 && $limit === 2)->once()->andReturn(['rows' => [['theme' => 'one'], ['theme' => 'two']], 'page_rows' => 3, 'provider_next_token' => 'next-google-page']);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token, $offset, $limit) => $matches($query) && $token === '' && $offset === 2 && $limit === 2)->once()->andReturn(['rows' => [['theme' => 'three']], 'page_rows' => 3, 'provider_next_token' => 'next-google-page']);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token, $offset) => $matches($query) && $token === 'next-google-page' && $offset === 0)->once()->andReturn(['rows' => [['theme' => 'four']], 'page_rows' => 1, 'provider_next_token' => '']);
         $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
         $token = $this->authorizeUser($user);
         $args = ['scope' => 'account', 'scope_id' => $account->id, 'category' => 'google_report', 'report' => 'pmax_search_themes', 'provider_asset_group_id' => '42', 'limit' => 2];
@@ -129,13 +131,13 @@ class AuditMcpTest extends TestCase
         $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
         $fetch->shouldReceive('fetchAuditPage')->andReturnUsing(function ($query) {
             if (str_starts_with($query, 'SELECT campaign.id, campaign.advertising_channel_type FROM campaign')) {
-                return ['rows' => [['campaign' => ['id' => '42', 'advertisingChannelType' => 'PERFORMANCE_MAX']]], 'provider_next_token' => ''];
+                return ['rows' => [['campaign' => ['id' => '42', 'advertisingChannelType' => 'PERFORMANCE_MAX']]], 'page_rows' => 1, 'provider_next_token' => ''];
             }
             if (str_contains($query, 'FROM customer')) {
                 throw new \RuntimeException('private provider details');
             }
 
-            return ['rows' => [], 'provider_next_token' => ''];
+            return ['rows' => [], 'page_rows' => 0, 'provider_next_token' => ''];
         });
         $service = $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
         $result = $service->read($account, ['2026-12-01', '2026-12-19'], 50, null, null, []);
@@ -158,10 +160,10 @@ class AuditMcpTest extends TestCase
         $fetch->shouldReceive('fetchAuditPage')->withArgs($signalQuery)->once()->andReturn(['rows' => [
             ['assetGroupSignal' => ['audience' => ['audience' => 'customers/456/audiences/101']]],
             ['assetGroupSignal' => ['audience' => ['audience' => 'customers/456/audiences/102']]],
-        ], 'provider_next_token' => '']);
+        ], 'page_rows' => 2, 'provider_next_token' => '']);
         $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, "FROM audience WHERE audience.resource_name IN ('customers/456/audiences/101', 'customers/456/audiences/102')") && $token === '')->once()->andReturn(['rows' => [
             ['audience' => ['resourceName' => 'customers/456/audiences/101', 'id' => '101', 'dimensions' => [['gender' => ['genders' => ['MALE']]]]]],
-        ], 'provider_next_token' => '']);
+        ], 'page_rows' => 1, 'provider_next_token' => '']);
         $service = $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
         $result = $service->read($account, ['2026-12-01', '2026-12-19'], 50, 'pmax_audience_signals', null, ['campaign' => '42']);
         $this->assertSame('observed', $result['data']['status']);
@@ -179,11 +181,87 @@ class AuditMcpTest extends TestCase
         $client = Client::create(['name' => 'Google', 'slug' => 'google']);
         $account = $this->account($client, 'google', '456');
         $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
-        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM audience WHERE audience.id = 101') && $token === '')->once()->andReturn(['rows' => [['audience' => ['id' => '101']]], 'provider_next_token' => '']);
+        $fetch->shouldReceive('fetchAuditPage')->withArgs(fn ($query, $token) => str_contains($query, 'FROM audience WHERE audience.id = 101') && $token === '')->once()->andReturn(['rows' => [['audience' => ['id' => '101']]], 'page_rows' => 1, 'provider_next_token' => '']);
         $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
         $token = $this->authorizeUser($user);
         $args = ['scope' => 'account', 'scope_id' => $account->id, 'category' => 'google_report', 'report' => 'audience_definitions', 'provider_audience_id' => '101'];
         $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $args])->assertJsonPath('result.structuredContent.data.rows.0.audience.id', '101')->assertJsonPath('result.structuredContent.data.applied_filters.audience', '101');
+    }
+
+    public function test_google_native_rest_page_returns_only_the_requested_slice_and_safe_error_codes(): void
+    {
+        $credentials = \Mockery::mock(\Google\Auth\FetchAuthTokenInterface::class);
+        $credentials->shouldReceive('fetchAuthToken')->once()->andReturn(['access_token' => 'private-access-token']);
+        $client = \Mockery::mock(\Google\Ads\GoogleAds\Lib\V23\GoogleAdsClient::class);
+        $client->shouldReceive('getOAuth2Credential')->once()->andReturn($credentials);
+        $client->shouldReceive('getDeveloperToken')->andReturn('private-developer-token');
+        $client->shouldReceive('getLoginCustomerId')->andReturn(789);
+        $client->shouldReceive('getLinkedCustomerId')->andReturn(null);
+        $rows = array_map(fn ($id) => ['campaign' => ['id' => (string) $id], 'metrics' => ['impressions' => '1000']], range(1, 10000));
+        Http::fake(['https://googleads.googleapis.com/v23/customers/456/googleAds:search' => Http::sequence()
+            ->push(['results' => $rows, 'nextPageToken' => 'next-native-page'])
+            ->push(['error' => ['status' => 'INVALID_ARGUMENT', 'message' => 'private provider text', 'details' => [['errors' => [['errorCode' => ['queryError' => 'PROHIBITED_FIELD_COMBINATION_IN_SELECT_CLAUSE']]]]]]], 400)]);
+        $fetch = new \App\Services\GoogleFetchService($client, '456');
+        $query = 'SELECT campaign.id, metrics.impressions FROM campaign';
+        $page = $fetch->fetchAuditPage($query, '', 9998, 2);
+        $this->assertSame(10000, $page['page_rows']);
+        $this->assertSame(['9999', '10000'], array_column(array_column($page['rows'], 'campaign'), 'id'));
+        $this->assertSame('next-native-page', $page['provider_next_token']);
+        try {
+            $fetch->fetchAuditPage($query, 'next-native-page', 0, 2);
+            $this->fail('Expected a safe provider exception.');
+        } catch (\App\Services\AuditMcp\GoogleAuditQueryException $error) {
+            $this->assertSame('INVALID_ARGUMENT', $error->getStatus());
+            $this->assertSame(['PROHIBITED_FIELD_COMBINATION_IN_SELECT_CLAUSE'], $error->providerErrorCodes);
+            $this->assertStringNotContainsString('private provider text', $error->getMessage());
+        }
+        Http::assertSent(fn ($request) => $request->hasHeader('Authorization', 'Bearer private-access-token') && $request->hasHeader('login-customer-id', '789') && ($request->data()['pageToken'] ?? null) === 'next-native-page');
+    }
+
+    public function test_google_batch_uses_product_fallback_and_returns_detailed_search_and_placement_rows(): void
+    {
+        config(['audit_mcp.provider_reads' => true]);
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Google', 'slug' => 'google']);
+        $account = $this->account($client, 'google', '456');
+        $fetch = \Mockery::mock(\App\Services\GoogleFetchService::class);
+        $fetch->shouldReceive('fetchAuditPage')->andReturnUsing(function ($query, $token, $offset, $limit) {
+            if (str_contains($query, 'FROM shopping_performance_view') && str_contains($query, 'segments.product_title')) {
+                throw new \App\Services\AuditMcp\GoogleAuditQueryException(400, 'INVALID_ARGUMENT', ['PROHIBITED_FIELD_COMBINATION_IN_SELECT_CLAUSE']);
+            }
+            $row = match (true) {
+                str_contains($query, 'FROM shopping_performance_view') => ['segments' => ['productItemId' => 'item-101'], 'metrics' => ['costMicros' => '500000']],
+                str_contains($query, 'FROM search_term_view') => ['searchTermView' => ['searchTerm' => 'test search'], 'metrics' => ['clicks' => '1']],
+                str_contains($query, 'FROM detail_placement_view') => ['detailPlacementView' => ['placement' => 'example.com'], 'metrics' => ['impressions' => '20']],
+            };
+
+            return ['rows' => [$row], 'page_rows' => 1, 'provider_next_token' => ''];
+        });
+        $this->partialMock(\App\Services\AuditMcp\GoogleAuditReports::class, fn ($mock) => $mock->shouldAllowMockingProtectedMethods()->shouldReceive('fetcher')->andReturn($fetch));
+        $token = $this->authorizeUser($user);
+        $args = ['scope' => 'account', 'scope_id' => $account->id, 'category' => 'batch', 'report_names' => ['shopping_products', 'search_terms', 'placements']];
+        $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $args])
+            ->assertJsonPath('result.structuredContent.reports.shopping_products.data.rows.0.segments.productItemId', 'item-101')
+            ->assertJsonPath('result.structuredContent.reports.shopping_products.data.status', 'partial')
+            ->assertJsonPath('result.structuredContent.reports.search_terms.data.rows.0.searchTermView.searchTerm', 'test search')
+            ->assertJsonPath('result.structuredContent.reports.placements.data.rows.0.detailPlacementView.placement', 'example.com')
+            ->assertJsonPath('result.structuredContent.remaining_report_names', []);
+    }
+
+    public function test_meta_batch_returns_multiple_read_only_diagnostics_in_one_call(): void
+    {
+        config(['audit_mcp.provider_reads' => true]);
+        $user = User::factory()->create(['role' => 'admin']);
+        $client = Client::create(['name' => 'Meta', 'slug' => 'meta']);
+        $account = $this->account($client, 'meta', '987');
+        Http::fake(['https://graph.facebook.com/*' => Http::response(['data' => [['spend' => '100', 'impressions' => '1000']]])]);
+        $token = $this->authorizeUser($user);
+        $args = ['scope' => 'account', 'scope_id' => $account->id, 'category' => 'batch', 'report_names' => ['placement', 'audience']];
+        $this->rpc($token, 'tools/call', ['name' => 'get_platform_diagnostics', 'arguments' => $args])
+            ->assertJsonPath('result.structuredContent.reports.placement.data.rows.0.spend', '100')
+            ->assertJsonPath('result.structuredContent.reports.audience.data.rows.0.impressions', '1000')
+            ->assertJsonPath('result.structuredContent.remaining_report_names', []);
+        Http::assertSentCount(2);
     }
 
     public function test_client_comprehensive_google_audit_continues_across_google_accounts(): void

@@ -4,10 +4,12 @@ namespace App\Services;
 
 use Google\Ads\GoogleAds\Lib\V23\GoogleAdsClient;
 use Google\Ads\GoogleAds\V23\Services\GoogleAdsRow;
-use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsRequest;
 use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsStreamRequest;
 use Google\Ads\GoogleAds\V23\Services\SearchGoogleAdsStreamResponse;
+use Google\ApiCore\ApiException;
 use Google\Protobuf\Internal\Message;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Support\Facades\Http;
 
 class GoogleFetchService
 {
@@ -35,6 +37,8 @@ class GoogleFetchService
     private string $customerId;
 
     private string $dateLiteral;
+
+    private ?string $auditAccessToken = null;
 
     public function __construct(
         private readonly GoogleAdsClient $client,
@@ -92,23 +96,60 @@ class GoogleFetchService
     /** Execute a bounded, server-defined diagnostic query. Callers must never pass user-supplied GAQL. */
     public function fetchAuditRows(string $query, int $maxRows): array
     {
-        return $this->searchStream($query, $maxRows, 20000);
+        return $this->fetchAuditPage($query, '', 0, $maxRows)['rows'];
     }
 
-    /** Fetch one Google Ads API page; the caller supplies only a server-defined query. */
-    public function fetchAuditPage(string $query, string $pageToken = ''): array
+    /** Fetch a slice of one native Search page using the same authorized Google Ads customer. */
+    public function fetchAuditPage(string $query, string $pageToken = '', int $offset = 0, ?int $limit = null): array
     {
-        $request = SearchGoogleAdsRequest::build($this->customerId, $query);
+        // Search returns up to 10,000 rows. The REST JSON representation avoids building
+        // thousands of PHP protobuf objects in the memory-constrained MCP web worker.
+        if ($this->auditAccessToken === null) {
+            $token = $this->client->getOAuth2Credential()->fetchAuthToken();
+            $this->auditAccessToken = $token['access_token'] ?? throw new ApiException('Google Ads authentication failed.', 401, 'UNAUTHENTICATED');
+        }
+        $headers = ['developer-token' => $this->client->getDeveloperToken()];
+        if ($this->client->getLoginCustomerId()) {
+            $headers['login-customer-id'] = (string) $this->client->getLoginCustomerId();
+        }
+        if ($this->client->getLinkedCustomerId()) {
+            $headers['linked-customer-id'] = (string) $this->client->getLinkedCustomerId();
+        }
+        $body = ['query' => $query];
         if ($pageToken !== '') {
-            $request->setPageToken($pageToken);
+            $body['pageToken'] = $pageToken;
         }
-        $page = $this->client->getGoogleAdsServiceClient()->search($request, ['timeoutMillis' => 20000])->getPage();
-        $rows = [];
-        foreach ($page as $row) {
-            $rows[] = $this->googleAdsRowToDecodedArray($row);
+        try {
+            $response = Http::withHeaders($headers)->withToken($this->auditAccessToken)->withOptions(['allow_redirects' => false])->connectTimeout(5)->timeout(20)
+                ->post('https://googleads.googleapis.com/v23/customers/'.$this->customerId.'/googleAds:search', $body);
+        } catch (ConnectionException $error) {
+            throw new ApiException('Google Ads report connection failed.', 503, 'UNAVAILABLE');
         }
+        $payload = $response->json();
+        if (! $response->successful()) {
+            $status = data_get($payload, 'error.status');
+            $status = is_string($status) && preg_match('/^[A-Z_]+$/D', $status) ? $status : 'UNKNOWN';
+            if ($response->status() === 401) {
+                $this->auditAccessToken = null;
+            }
+            $codes = [];
+            foreach (data_get($payload, 'error.details', []) as $detail) {
+                foreach ($detail['errors'] ?? [] as $error) {
+                    foreach ($error['errorCode'] ?? [] as $code) {
+                        if (is_string($code) && preg_match('/^[A-Z_0-9]+$/D', $code)) {
+                            $codes[] = $code;
+                        }
+                    }
+                }
+            }
+            throw new \App\Services\AuditMcp\GoogleAuditQueryException($response->status(), $status, array_values(array_unique($codes)));
+        }
+        if (! is_array($payload) || (isset($payload['results']) && ! is_array($payload['results']))) {
+            throw new ApiException('Google Ads returned an invalid report response.', 502, 'INTERNAL');
+        }
+        $rows = $payload['results'] ?? [];
 
-        return ['rows' => $rows, 'provider_next_token' => (string) $page->getNextPageToken()];
+        return ['rows' => array_slice($rows, $offset, $limit), 'page_rows' => count($rows), 'provider_next_token' => (string) ($payload['nextPageToken'] ?? '')];
     }
 
     /**
