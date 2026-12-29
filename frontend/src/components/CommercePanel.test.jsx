@@ -1,13 +1,16 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import CommercePanel from './CommercePanel'
 
-const { api, auth } = vi.hoisted(() => ({ api: { getShopifyConnection: vi.fn(), getShopifyReport: vi.fn(), connectShopify: vi.fn() }, auth: { user: { role: 'viewer' }, features: { shopify: true } } }))
+const { api, auth } = vi.hoisted(() => ({ api: { getShopifyConnection: vi.fn(), getShopifyReport: vi.fn(), connectShopify: vi.fn(), generateShopifyLink: vi.fn() }, auth: { user: { role: 'viewer' }, features: { shopify: true } } }))
 vi.mock('../api/client', () => ({ api }))
 vi.mock('../context/AuthContext', () => ({ useAuth: () => auth }))
-function mount(ui) { return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MemoryRouter>{ui}</MemoryRouter></QueryClientProvider>) }
+function mount(ui) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return { ...render(ui, { wrapper: ({ children }) => <QueryClientProvider client={queryClient}><MemoryRouter>{children}</MemoryRouter></QueryClientProvider> }), queryClient }
+}
 beforeEach(() => { vi.clearAllMocks(); auth.features.shopify = true; auth.user.role = 'viewer' })
 afterEach(() => { cleanup(); vi.restoreAllMocks() })
 describe('Shopify reporting boundaries', () => {
@@ -77,5 +80,74 @@ describe('Shopify reporting boundaries', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Shopify setup is incomplete.')
     expect(tab.close).toHaveBeenCalled()
     expect(tab.location.replace).not.toHaveBeenCalled()
+  })
+
+  it('displays and copies the public app code, and regenerates it without opening another tab', async () => {
+    auth.user.role = 'admin'
+    api.getShopifyConnection.mockResolvedValue({ data: { store: null } })
+    const token = 'a'.repeat(48)
+    api.connectShopify.mockResolvedValue({ data: { url: 'https://apps.shopify.com/sharkads', token, expires_in: 900 } })
+    api.generateShopifyLink.mockResolvedValue({ data: { token: 'b'.repeat(48), expires_in: 900 } })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const tab = { opener: window, location: { replace: vi.fn() }, close: vi.fn() }
+    const open = vi.spyOn(window, 'open').mockReturnValue(tab)
+    mount(<CommercePanel clientId="15"/>)
+    await screen.findByText('Not connected')
+    fireEvent.click(screen.getByRole('button', { name: 'Connect Shopify' }))
+    expect(await screen.findByLabelText('Linking code')).toHaveValue(token)
+    fireEvent.click(screen.getByRole('button', { name: 'Copy code' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(token))
+    expect(await screen.findByText('Linking code copied.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Generate new code' }))
+    await waitFor(() => expect(screen.getByLabelText('Linking code')).toHaveValue('b'.repeat(48)))
+    expect(api.generateShopifyLink).toHaveBeenCalledWith('15')
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(tab.location.replace).toHaveBeenCalledWith('https://apps.shopify.com/sharkads')
+  })
+
+  it('clears an expired code and disables copying while allowing regeneration', async () => {
+    auth.user.role = 'admin'
+    api.getShopifyConnection.mockResolvedValue({ data: { store: null } })
+    api.connectShopify.mockResolvedValue({ data: { url: 'https://apps.shopify.com/sharkads', token: 'a'.repeat(48), expires_in: 1 } })
+    vi.spyOn(window, 'open').mockReturnValue({ location: { replace: vi.fn() }, close: vi.fn() })
+    mount(<CommercePanel clientId="15"/>)
+    await screen.findByText('Not connected')
+    fireEvent.click(screen.getByRole('button', { name: 'Connect Shopify' }))
+    await screen.findByLabelText('Linking code')
+    expect(await screen.findByText('Code expired.', {}, { timeout: 2000 })).toBeInTheDocument()
+    expect(screen.getByLabelText('Linking code')).toHaveValue('')
+    expect(screen.getByRole('button', { name: 'Copy code' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Generate new code' })).toBeEnabled()
+  })
+
+  it('discards the code when navigating to a different client', async () => {
+    auth.user.role = 'admin'
+    api.getShopifyConnection.mockResolvedValue({ data: { store: null } })
+    api.connectShopify.mockResolvedValue({ data: { url: 'https://apps.shopify.com/sharkads', token: 'a'.repeat(48), expires_in: 900 } })
+    vi.spyOn(window, 'open').mockReturnValue({ location: { replace: vi.fn() }, close: vi.fn() })
+    const { rerender } = mount(<CommercePanel clientId="15"/>)
+    await screen.findByText('Not connected')
+    fireEvent.click(screen.getByRole('button', { name: 'Connect Shopify' }))
+    await screen.findByLabelText('Linking code')
+    rerender(<CommercePanel clientId="16"/>)
+    expect(screen.queryByLabelText('Linking code')).not.toBeInTheDocument()
+  })
+
+  it('hides the code when the connection refresh finds the linked store', async () => {
+    auth.user.role = 'admin'
+    api.getShopifyConnection.mockResolvedValue({ data: { store: null } })
+    api.connectShopify.mockResolvedValue({ data: { url: 'https://apps.shopify.com/sharkads', token: 'a'.repeat(48), expires_in: 900 } })
+    vi.spyOn(window, 'open').mockReturnValue({ location: { replace: vi.fn() }, close: vi.fn() })
+    const { queryClient } = mount(<CommercePanel clientId="15"/>)
+    await screen.findByText('Not connected')
+    fireEvent.click(screen.getByRole('button', { name: 'Connect Shopify' }))
+    await screen.findByLabelText('Linking code')
+    const store = { id: 1, name: 'Fixture store', timezone: 'UTC' }
+    api.getShopifyConnection.mockResolvedValue({ data: { store } })
+    api.getShopifyReport.mockResolvedValue({ data: { store, orders: 1, revenue: [], trend: [], warnings: [], range: { from: '2026-11-01', to: '2026-11-07' } } })
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: ['shopify-connection', '15'] }) })
+    expect(await screen.findByText('Fixture store')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Linking code')).not.toBeInTheDocument()
   })
 })

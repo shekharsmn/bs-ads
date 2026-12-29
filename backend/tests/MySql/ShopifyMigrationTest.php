@@ -35,6 +35,71 @@ class ShopifyMigrationTest extends TestCase
         $this->assertCount(2, Schema::getForeignKeys('performance_pulse_destination'));
     }
 
+    public function test_link_codes_serialize_concurrent_confirmation_and_regeneration(): void
+    {
+        $client = \App\Models\Client::create(['name' => 'Link fixture', 'slug' => 'link-fixture', 'objective' => 'ecommerce']);
+        $user = \App\Models\User::factory()->create(['role' => 'admin']);
+        $app = \App\Shopify\Models\AppRegistration::create(['slug' => 'link-fixture', 'name' => 'Link fixture',
+            'client_key' => 'synthetic-client-key', 'secret' => 'synthetic-secret', 'distribution' => 'public']);
+        $store = \App\Shopify\Models\Store::create(['gid' => 'gid://shopify/Shop/1', 'domain' => 'link-fixture.myshopify.com',
+            'name' => 'Link fixture', 'timezone' => 'UTC', 'currency' => 'INR']);
+        $install = \App\Shopify\Models\Installation::create(['app_id' => $app->id, 'store_id' => $store->id, 'status' => 'active']);
+        $environment = [
+            'APP_ENV' => 'testing', 'APP_KEY' => config('app.key'), 'DB_CONNECTION' => 'mysql',
+            'DB_HOST' => '127.0.0.1', 'DB_PORT' => '43316', 'DB_DATABASE' => 'bs_ads_shopify_test',
+            'DB_USERNAME' => 'bs_ads_test', 'DB_PASSWORD' => config('database.connections.mysql.password'),
+            'DB_URL' => false, 'DB_SOCKET' => '', 'CACHE_STORE' => 'array', 'QUEUE_CONNECTION' => 'sync',
+        ];
+        $code = <<<'PHP'
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+echo "ready\n";
+try {
+    $links = app(App\Shopify\LinkService::class);
+    if ($argv[1] === 'regenerate') {
+        $token = $links->create(App\Models\Client::findOrFail($argv[2]), App\Models\User::findOrFail($argv[3]), false);
+        echo json_encode(['token' => $token]);
+    } else {
+        $links->confirm(App\Shopify\Models\Installation::findOrFail($argv[4]), $argv[5]);
+        echo json_encode(['result' => 'linked']);
+    }
+} catch (App\Shopify\ShopifyException $error) {
+    echo json_encode(['result' => $error->errorCode]);
+}
+PHP;
+        foreach ([['confirm', 'confirm'], ['confirm', 'regenerate'], ['regenerate', 'regenerate']] as $actions) {
+            $token = app(\App\Shopify\LinkService::class)->create($client, $user, false);
+            $processes = [];
+            DB::beginTransaction();
+            try {
+                \App\Models\Client::whereKey($client->id)->lockForUpdate()->firstOrFail();
+                foreach ($actions as $action) {
+                    $process = new \Symfony\Component\Process\Process([PHP_BINARY, '-r', $code, $action,
+                        (string) $client->id, (string) $user->id, (string) $install->id, $token], base_path(), $environment, timeout: 20);
+                    $processes[] = $process;
+                    $process->start();
+                    $process->waitUntil(fn () => str_contains($process->getOutput(), "ready\n"));
+                }
+            } finally {
+                DB::commit();
+            }
+            $results = [];
+            foreach ($processes as $process) {
+                $this->assertSame(0, $process->wait(), $process->getErrorOutput());
+                $results[] = json_decode(substr($process->getOutput(), strlen("ready\n")), true, flags: JSON_THROW_ON_ERROR);
+            }
+            if ($actions === ['confirm', 'confirm']) {
+                $this->assertEqualsCanonicalizing(['linked', 'link_expired'], array_column($results, 'result'));
+                $this->assertSame(0, \App\Shopify\Models\LinkIntent::whereNull('used_at')->count());
+            } else {
+                $pending = \App\Shopify\Models\LinkIntent::whereNull('used_at')->sole();
+                $this->assertContains($pending->token_hash, array_map(fn ($result) => hash('sha256', $result['token'] ?? ''), $results));
+            }
+        }
+        $this->assertSame($client->id, $store->fresh()->client_id);
+    }
+
     public function test_partial_constraint_failure_is_repaired_without_losing_rows(): void
     {
         Schema::table('shop_installs', fn ($t) => $t->dropForeign('shop_inst_app_fk'));
