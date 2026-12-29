@@ -40,6 +40,13 @@
 .commerce-manage>summary { color:#64748b; cursor:pointer; }
 .commerce-disconnect { position:absolute; z-index:2; right:0; top:22px; width:max-content; padding:9px 12px; border:1px solid #fecdd3; border-radius:7px; background:#fff; box-shadow:0 6px 18px #0f172a0d; color:#be123c; font-size:11px; }
 .commerce-connect.ops-primary { margin:0; padding:9px 13px; font-size:11px; }
+.commerce-link { margin-top:16px; padding:14px; border:1px solid #dbeafe; border-radius:9px; background:#f8faff; }
+.commerce-link>label { color:#334155; font-size:11px; font-weight:650; }
+.commerce-link>p { margin:6px 0 12px; color:#64748b; font-size:11px; line-height:1.5; }
+.commerce-link-copy { display:flex; align-items:center; gap:8px; }
+.commerce-link-copy input { width:100%; min-width:0; height:35px; padding:0 10px; border:1px solid #dbe3ee; border-radius:7px; background:#fff; color:#334155; font:12px monospace; }
+.commerce-link-copy button { flex-shrink:0; }
+.commerce-link-footer { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:10px; color:#64748b; font-size:10px; }
 .commerce-warning { margin:12px 0; padding:8px 10px; border-radius:7px; background:#fffbeb; color:#a16207; font-size:11px; line-height:1.5; }
 .commerce-panel [role="alert"] { background:#fff1f2; color:#be123c; }
 .commerce-message { margin:10px 0; color:#64748b; font-size:11px; }

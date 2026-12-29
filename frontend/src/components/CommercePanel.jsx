@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Clock3, RefreshCw, ShoppingBag } from 'lucide-react'
 import { api } from '../api/client'
@@ -8,6 +8,10 @@ import './CommercePanel.css'
 const formatAmount = value => new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)
 
 export default function CommercePanel({ clientId }) {
+  return <ClientShopifyConnection key={clientId} clientId={clientId}/>
+}
+
+function ClientShopifyConnection({ clientId }) {
   const { user, features } = useAuth()
   const qc = useQueryClient()
   const [period, setPeriod] = useState('last_30_days')
@@ -15,6 +19,14 @@ export default function CommercePanel({ clientId }) {
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [linkCode, setLinkCode] = useState(null)
+  useEffect(() => {
+    if (!linkCode || linkCode.expired) return
+    const timer = window.setTimeout(() => {
+      setLinkCode({ ...linkCode, token: '', expired: true })
+    }, Math.max(0, linkCode.expiresAt - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [linkCode])
   const enabled = Boolean(features?.shopify)
   const connection = useQuery({
     queryKey: ['shopify-connection', clientId],
@@ -38,6 +50,23 @@ export default function CommercePanel({ clientId }) {
     catch (e) { setError(e.response?.data?.message || 'Shopify request failed.') }
     finally { setBusy(false) }
   }
+  const showLinkCode = data => {
+    if (!data.token) { setLinkCode(null); return }
+    setLinkCode({ token: data.token, expiresAt: Date.now() + data.expires_in * 1000, expired: false })
+  }
+  const copyLinkCode = async () => {
+    setError('')
+    if (!linkCode || Date.now() >= linkCode.expiresAt) {
+      setError('This linking code has expired. Generate a new code.')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(linkCode.token)
+      setMessage('Linking code copied.')
+    } catch {
+      setError('Select the linking code and copy it manually.')
+    }
+  }
   const connect = () => {
     const tab = window.open('about:blank', '_blank')
     if (!tab) { setError('Allow pop-ups to connect Shopify.'); return }
@@ -45,6 +74,7 @@ export default function CommercePanel({ clientId }) {
     perform(async () => {
       try {
         const response = await api.connectShopify(clientId)
+        showLinkCode(response.data)
         tab.location.replace(response.data.url)
       } catch (e) { tab.close(); throw e }
     })
@@ -81,5 +111,21 @@ export default function CommercePanel({ clientId }) {
     </>}
     {report.isPending && connected && validRange && <p role="status" className="commerce-message">Loading store data…</p>}
     {user?.role === 'admin' && (!store || (status && status !== 'active')) && <button className="ops-primary commerce-connect" disabled={busy || connection.isPending} onClick={connect}>Connect Shopify</button>}
+    {user?.role === 'admin' && linkCode && !store && <div className="commerce-link">
+      <label htmlFor={`shopify-link-${clientId}`}>Linking code</label>
+      <p>In the Shopify app, paste this code into Optional agency connection, authorize the store, and confirm.</p>
+      <div className="commerce-link-copy">
+        <input id={`shopify-link-${clientId}`} value={linkCode.token} disabled={linkCode.expired} readOnly autoComplete="off" spellCheck={false} onFocus={event => event.target.select()}/>
+        <button className="commerce-refresh" disabled={linkCode.expired} onClick={copyLinkCode}>Copy code</button>
+      </div>
+      <div className="commerce-link-footer">
+        {linkCode.expired ? <span role="status">Code expired.</span> : <span>Expires at <time dateTime={new Date(linkCode.expiresAt).toISOString()}>{new Date(linkCode.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</time> · single use</span>}
+        <button className="commerce-refresh" disabled={busy} onClick={() => perform(async () => {
+          const response = await api.generateShopifyLink(clientId)
+          showLinkCode(response.data)
+          setMessage('New linking code generated. The previous code is no longer valid.')
+        })}>Generate new code</button>
+      </div>
+    </div>}
   </section>
 }

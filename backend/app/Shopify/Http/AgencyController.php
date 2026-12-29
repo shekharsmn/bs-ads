@@ -65,17 +65,25 @@ final class AgencyController
             'registrations' => $r->user()->isAdmin() ? AppRegistration::where('active', true)->where(fn ($q) => $q->where('client_id', $client->id)->orWhere('distribution', 'public'))->get(['id', 'name', 'slug', 'install_url', 'client_id']) : []];
     }
 
-    public function connect(Request $r, Client $client)
+    public function connect(Request $r, Client $client, LinkService $links)
     {
         ClientAccess::authorize($r->user(), $client, true);
         abort_unless(in_array($client->objective, ['ecommerce', 'both'], true), 422, 'Shopify requires an ecommerce client.');
         $apps = AppRegistration::where('active', true)->where('distribution', 'custom')->where('client_id', $client->id)->get();
+        if ($apps->isEmpty()) {
+            $apps = AppRegistration::where('active', true)->where('distribution', 'public')->get();
+        }
         abort_if($apps->isEmpty(), 409, 'Shopify has not been configured for this client.');
         abort_unless($apps->count() === 1, 409, 'Multiple Shopify registrations are configured for this client.');
         $app = $apps->first();
         abort_unless($app->install_url, 409, 'Shopify setup is incomplete for this client.');
 
-        return ['url' => $app->install_url];
+        $data = ['url' => $app->install_url];
+        if ($app->distribution === 'public' && ! Store::where('client_id', $client->id)->exists()) {
+            $data += ['token' => $links->create($client, $r->user(), false), 'expires_in' => 900];
+        }
+
+        return response()->json($data)->header('Cache-Control', 'no-store');
     }
 
     public function report(Request $r, Client $client, CommerceReadService $reports)
@@ -96,9 +104,11 @@ final class AgencyController
     public function link(Request $r, Client $client, LinkService $links)
     {
         ClientAccess::authorize($r->user(), $client, true);
+        abort_unless(in_array($client->objective, ['ecommerce', 'both'], true), 422, 'Shopify requires an ecommerce client.');
         $data = $r->validate(['replace' => 'sometimes|boolean']);
 
-        return response()->json(['token' => $links->create($client, $r->user(), $data['replace'] ?? false), 'expires_in' => 900], 201);
+        return response()->json(['token' => $links->create($client, $r->user(), $data['replace'] ?? false), 'expires_in' => 900], 201)
+            ->header('Cache-Control', 'no-store');
     }
 
     public function refresh(Request $r, Client $client, SyncCoordinator $sync)

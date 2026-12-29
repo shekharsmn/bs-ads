@@ -185,6 +185,108 @@ class ShopifyTest extends TestCase
         $this->postJson('/api/clients/'.$client->id.'/shopify/connect')->assertOk()->assertExactJson(['url' => $app->install_url]);
     }
 
+    public function test_public_connection_issues_a_code_and_links_only_after_merchant_confirmation(): void
+    {
+        [$client, $app, $store] = $this->fixture();
+        $app->update(['distribution' => 'public', 'client_id' => null, 'install_url' => 'https://admin.shopify.com/oauth/install?client_id=synthetic']);
+        $store->update(['client_id' => null]);
+        $admin = User::factory()->create(['role' => 'admin']);
+
+        $response = $this->actingAs($admin)->postJson('/api/clients/'.$client->id.'/shopify/connect')
+            ->assertOk()->assertJsonPath('url', $app->install_url)->assertJsonPath('expires_in', 900)
+            ->assertHeader('Cache-Control', 'no-store, private');
+        $token = $response->json('token');
+        $this->assertSame(48, strlen($token));
+        $this->assertDatabaseHas('shop_links', ['client_id' => $client->id, 'token_hash' => hash('sha256', $token), 'used_at' => null]);
+        $this->assertNull($store->fresh()->client_id);
+
+        $this->withHeaders(['Authorization' => 'Bearer '.$this->jwt($app), 'X-Shopify-Registration' => $app->slug])
+            ->postJson('/api/shopify/embedded/link', ['token' => $token, 'confirm' => false])->assertUnprocessable();
+        $this->assertNull($store->fresh()->client_id);
+        $this->postJson('/api/shopify/embedded/link', ['token' => $token, 'confirm' => true])->assertNoContent();
+        $this->assertSame($client->id, $store->fresh()->client_id);
+        $this->postJson('/api/shopify/embedded/link', ['token' => $token, 'confirm' => true])
+            ->assertUnprocessable()->assertJsonPath('message', 'link_expired');
+        $this->getJson('/api/clients/'.$client->id.'/shopify')->assertOk()->assertJsonPath('store.id', $store->id);
+        $this->postJson('/api/clients/'.$client->id.'/shopify/connect')->assertOk()->assertJsonMissingPath('token');
+    }
+
+    public function test_custom_registration_takes_precedence_over_the_public_app(): void
+    {
+        [$client, $app] = $this->fixture();
+        $app->update(['install_url' => 'https://admin.shopify.com/oauth/install?client_id=custom']);
+        AppRegistration::create(['slug' => 'public', 'name' => 'Public', 'client_key' => 'public-client-id',
+            'secret' => 'synthetic-public-secret', 'distribution' => 'public', 'install_url' => 'https://apps.shopify.com/sharkads']);
+        $this->actingAs(User::factory()->create(['role' => 'admin']))
+            ->postJson('/api/clients/'.$client->id.'/shopify/connect')->assertOk()->assertExactJson(['url' => $app->install_url]);
+        $this->assertDatabaseCount('shop_links', 0);
+    }
+
+    public function test_public_connection_rejects_inactive_incomplete_and_ambiguous_registrations(): void
+    {
+        [$client, $app, $store] = $this->fixture();
+        $store->update(['client_id' => null]);
+        $app->update(['distribution' => 'public', 'client_id' => null, 'active' => false]);
+        $this->actingAs(User::factory()->create(['role' => 'admin']));
+        $path = '/api/clients/'.$client->id.'/shopify/connect';
+        $this->postJson($path)->assertStatus(409);
+        $app->update(['active' => true]);
+        $this->postJson($path)->assertStatus(409);
+        AppRegistration::create(['slug' => 'other-public', 'name' => 'Other public', 'client_key' => 'other-public-id',
+            'secret' => 'synthetic-public-secret', 'distribution' => 'public', 'install_url' => 'https://apps.shopify.com/sharkads']);
+        $this->postJson($path)->assertStatus(409);
+        $this->assertDatabaseCount('shop_links', 0);
+    }
+
+    public function test_regenerating_a_code_invalidates_the_previous_code(): void
+    {
+        [$client, $app, $store, $install] = $this->fixture();
+        $app->update(['distribution' => 'public', 'client_id' => null]);
+        $store->update(['client_id' => null]);
+        $this->actingAs(User::factory()->create(['role' => 'admin']));
+        $path = '/api/clients/'.$client->id.'/shopify/link';
+        $first = $this->postJson($path)->assertCreated()->json('token');
+        $second = $this->postJson($path)->assertCreated()->assertHeader('Cache-Control', 'no-store, private')->json('token');
+        try {
+            app(LinkService::class)->confirm($install, $first);
+            $this->fail('Superseded code was accepted.');
+        } catch (ShopifyException $error) {
+            $this->assertSame('link_expired', $error->errorCode);
+        }
+        app(LinkService::class)->confirm($install, $second);
+        $this->assertSame($client->id, $store->fresh()->client_id);
+    }
+
+    public function test_linking_refuses_other_clients_stores_and_requires_explicit_replacement(): void
+    {
+        [$client, $app, $store, $install] = $this->fixture();
+        $app->update(['distribution' => 'public', 'client_id' => null]);
+        $other = Client::create(['name' => 'Other client', 'slug' => 'other-client', 'objective' => 'ecommerce']);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $links = app(LinkService::class);
+        $store->update(['client_id' => $other->id]);
+        $token = $links->create($client, $admin, false);
+        try {
+            $links->confirm($install, $token);
+            $this->fail('Another client lost its store.');
+        } catch (ShopifyException $error) {
+            $this->assertSame('store_already_linked', $error->errorCode);
+        }
+        $store->update(['client_id' => null]);
+        $existing = Store::create(['gid' => 'gid://shopify/Shop/99', 'domain' => 'existing.myshopify.com',
+            'name' => 'Existing', 'timezone' => 'UTC', 'currency' => 'INR', 'client_id' => $client->id]);
+        try {
+            $links->confirm($install, $token);
+            $this->fail('Existing store was replaced without confirmation.');
+        } catch (ShopifyException $error) {
+            $this->assertSame('replacement_confirmation_required', $error->errorCode);
+        }
+        $this->assertSame($client->id, $existing->fresh()->client_id);
+        $links->confirm($install, $links->create($client, $admin, true));
+        $this->assertNull($existing->fresh()->client_id);
+        $this->assertSame($client->id, $store->fresh()->client_id);
+    }
+
     public function test_verified_custom_installation_links_its_preassigned_client_without_a_manual_code(): void
     {
         [$client, $app, $store] = $this->fixture();
