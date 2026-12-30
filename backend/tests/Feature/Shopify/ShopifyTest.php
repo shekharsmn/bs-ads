@@ -27,6 +27,163 @@ class ShopifyTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_incremental_sync_uses_quoted_window_without_waiting_for_a_bulk_export(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $this->freezeTime();
+        $run = SyncRun::create(['install_id' => $install->id, 'generation' => 1, 'kind' => 'incremental', 'stage' => 'start', 'from_at' => now()->subMinutes(20), 'until_at' => now()]);
+        Http::fake(['*' => Http::response(['data' => ['shop' => ['id' => $store->gid, 'name' => 'Fixture', 'ianaTimezone' => 'Asia/Kolkata', 'currencyCode' => 'INR']]])]);
+        app(SyncEngine::class)->step($run);
+        $this->assertSame('import', $run->fresh()->stage);
+        $this->assertSame('cursor', $run->checkpoint['mode']);
+        $this->assertSame("created_at:>='".now()->subDays(60)->toIso8601String()."' updated_at:>='".now()->subMinutes(20)->toIso8601String()."' updated_at:<'".now()->toIso8601String()."'", $run->checkpoint['filter']);
+        Http::assertSentCount(1);
+    }
+
+    public function test_worker_imports_one_thousand_orders_with_bounded_slices_and_two_reads_per_order(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $this->freezeTime();
+        $version = now()->toIso8601String();
+        Http::fake(function ($request) use ($version) {
+            $variables = (array) $request['variables'];
+            if (str_contains($request['query'], 'query Orders(')) {
+                $after = (int) ($variables['after'] ?? 0);
+                $nodes = array_map(fn ($n) => ['id' => 'gid://shopify/Order/'.$n, 'updatedAt' => $version], range($after + 1, $after + 50));
+
+                return Http::response(['data' => ['orders' => ['nodes' => $nodes, 'pageInfo' => ['hasNextPage' => $after + 50 < 1000, 'endCursor' => (string) ($after + 50)]]]]);
+            }
+            $id = $variables['id'];
+            $order = ['id' => $id, 'updatedAt' => $version, 'createdAt' => $version, 'processedAt' => null, 'test' => true, 'cancelledAt' => null, 'displayFinancialStatus' => 'PENDING'];
+            if (str_contains($request['query'], 'OrderSnapshot')) {
+                $money = ['shopMoney' => ['amount' => '100', 'currencyCode' => 'INR']];
+                $zero = ['shopMoney' => ['amount' => '0', 'currencyCode' => 'INR']];
+                $order['agreements'] = ['edges' => [['cursor' => 'a1', 'node' => ['id' => $id.'/a1', 'happenedAt' => $version, 'sales' => ['nodes' => [['id' => $id.'/s1', 'lineType' => 'PRODUCT', 'actionType' => 'ORDER', 'totalAmount' => $money, 'totalTaxAmount' => $zero, 'totalDiscountAmountBeforeTaxes' => $zero]], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => 's1']]]]], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => 'a1']];
+            } else {
+                $this->assertStringContainsString('OrderIdentity', $request['query']);
+            }
+
+            return Http::response(['data' => ['order' => $order]]);
+        });
+        $run = SyncRun::create(['install_id' => $install->id, 'generation' => 1, 'kind' => 'history', 'until_at' => now(), 'stage' => 'import',
+            'checkpoint' => ['mode' => 'cursor', 'catching_up' => true, 'cursor' => null, 'filter' => 'test:true']]);
+        $executions = 0;
+        do {
+            (new \App\Shopify\Jobs\SyncShop($run->id))->handle(app(SyncEngine::class));
+            $executions++;
+            $this->assertLessThanOrEqual(50 * $executions, $run->fresh()->records);
+        } while ($run->fresh()->status !== 'completed' && $executions < 200);
+        $this->assertSame('completed', $run->fresh()->status);
+        $this->assertSame(1000, $run->fresh()->records);
+        $this->assertSame(1000, Order::where('sync_state', 'ready')->count());
+        $this->assertSame(1000, Sale::count());
+        $this->assertLessThan(150, $executions);
+        Http::assertSentCount(2020);
+        $report = app(CommerceReadService::class)->report($store->fresh(), ['period' => 'last_30_days', 'include_test_orders' => '1']);
+        $this->assertSame(1000, $report['orders']);
+        $this->assertSame('100000.000000', $report['revenue'][0]['net_sales']);
+        // Duplicate delivery of the terminal job cannot re-import or queue more work.
+        $queued = Queue::pushed(\App\Shopify\Jobs\SyncShop::class)->count();
+        (new \App\Shopify\Jobs\SyncShop($run->id))->handle(app(SyncEngine::class));
+        $this->assertSame($queued, Queue::pushed(\App\Shopify\Jobs\SyncShop::class)->count());
+        Http::assertSentCount(2020);
+    }
+
+    public function test_worker_yields_at_bulk_poll_delay_and_checks_revocation_between_steps(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $run = SyncRun::create(['install_id' => $install->id, 'generation' => 1, 'kind' => 'history', 'until_at' => now(), 'stage' => 'poll', 'operation_gid' => 'bulk-1']);
+        Http::fake(function ($request) use ($store, $install) {
+            if (str_contains($request['query'], 'query Operation(')) {
+                return Http::response(['data' => ['node' => ['status' => 'RUNNING']]]);
+            }
+            $install->update(['status' => 'revoked']);
+
+            return Http::response(['data' => ['shop' => ['id' => $store->gid, 'name' => 'Fixture', 'ianaTimezone' => 'Asia/Kolkata', 'currencyCode' => 'INR']]]);
+        });
+        (new \App\Shopify\Jobs\SyncShop($run->id))->handle(app(SyncEngine::class));
+        Http::assertSentCount(1);
+        Queue::assertPushed(\App\Shopify\Jobs\SyncShop::class, fn ($job) => $job->delay !== null);
+        $run->update(['stage' => 'start']);
+        // Incremental start performs only metadata lookup, then the slice rechecks authorization.
+        $run->update(['kind' => 'incremental']);
+        (new \App\Shopify\Jobs\SyncShop($run->id))->handle(app(SyncEngine::class));
+        $this->assertSame('cancelled', $run->fresh()->status);
+    }
+
+    public function test_worker_rolls_back_published_snapshot_if_advancing_checkpoint_fails(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $version = now()->toIso8601String();
+        $metadata = ['id' => 'gid://shopify/Order/91', 'updatedAt' => $version, 'createdAt' => $version, 'processedAt' => null, 'test' => true, 'cancelledAt' => null];
+        $order = Order::create(['store_id' => $store->id, 'install_id' => $install->id, 'gid' => $metadata['id'], 'placed_at' => now(), 'source_updated_at' => $version, 'sales_key' => 'old', 'sync_state' => 'ready']);
+        $run = SyncRun::create(['install_id' => $install->id, 'generation' => 1, 'kind' => 'history', 'until_at' => now(), 'stage' => 'finish_order', 'records' => 0,
+            'checkpoint' => ['order_gid' => $metadata['id'], 'order_id' => $order->id, 'order' => $metadata, 'snapshot' => 'new']]);
+        Http::fake(['*' => Http::response(['data' => ['order' => $metadata]])]);
+        $event = 'eloquent.updating: '.SyncRun::class;
+        \Illuminate\Support\Facades\Event::listen($event, function ($model) {
+            if ($model->isDirty('stage') && $model->stage === 'import') {
+                throw new \RuntimeException('simulated_checkpoint_failure');
+            }
+        });
+        try {
+            app(SyncEngine::class)->step($run);
+            $this->fail('Checkpoint failure was not surfaced.');
+        } catch (\RuntimeException $error) {
+            $this->assertSame('simulated_checkpoint_failure', $error->getMessage());
+        } finally {
+            \Illuminate\Support\Facades\Event::forget($event);
+        }
+        $this->assertSame('old', $order->fresh()->sales_key);
+        $this->assertSame('finish_order', $run->fresh()->stage);
+        $this->assertSame(0, $run->fresh()->records);
+    }
+
+    public function test_combined_read_keeps_later_agreement_pages_and_restarts_a_changed_order(): void
+    {
+        [,, $store, $install] = $this->fixture();
+        $version = now()->subMinute()->toIso8601String();
+        $changed = false;
+        Http::fake(function ($request) use (&$version, &$changed) {
+            $metadata = ['id' => 'gid://shopify/Order/92', 'updatedAt' => $version, 'createdAt' => $version, 'processedAt' => null, 'test' => true, 'cancelledAt' => null];
+            $sales = function ($n) {
+                $money = ['shopMoney' => ['amount' => '100', 'currencyCode' => 'INR']];
+                $zero = ['shopMoney' => ['amount' => '0', 'currencyCode' => 'INR']];
+
+                return ['nodes' => [['id' => 'sale-'.$n, 'lineType' => 'PRODUCT', 'actionType' => 'ORDER', 'totalAmount' => $money, 'totalTaxAmount' => $zero]], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => 's'.$n]];
+            };
+            if (str_contains($request['query'], 'OrderSnapshot')) {
+                $metadata['agreements'] = ['edges' => array_map(fn ($n) => ['cursor' => 'a'.$n, 'node' => ['id' => 'agreement-'.$n, 'happenedAt' => $version, 'sales' => $sales($n)]], range(1, 5)), 'pageInfo' => ['hasNextPage' => true, 'endCursor' => 'a5']];
+            } elseif (str_contains($request['query'], 'OrderAgreements')) {
+                $this->assertSame('a5', ((array) $request['variables'])['after']);
+                $metadata['agreements'] = ['edges' => [['cursor' => 'a6', 'node' => ['id' => 'agreement-6', 'happenedAt' => $version]]], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => 'a6']];
+            } elseif (str_contains($request['query'], 'AgreementSales')) {
+                $this->assertSame('a5', ((array) $request['variables'])['agreementAfter']);
+                $metadata['agreements'] = ['nodes' => [['id' => 'agreement-6', 'sales' => $sales(6)]]];
+            } else {
+                $this->assertStringContainsString('OrderIdentity', $request['query']);
+                if (! $changed) {
+                    $version = now()->toIso8601String();
+                    $metadata['updatedAt'] = $version;
+                    $changed = true;
+                }
+            }
+
+            return Http::response(['data' => ['order' => $metadata]]);
+        });
+        $run = SyncRun::create(['install_id' => $install->id, 'generation' => 1, 'kind' => 'history', 'until_at' => now(), 'stage' => 'order', 'records' => 0,
+            'checkpoint' => ['mode' => 'cursor', 'catching_up' => true, 'page' => [], 'has_next' => false, 'order_gid' => 'gid://shopify/Order/92']]);
+        for ($i = 0; $i < 3 && $run->fresh()->status !== 'completed'; $i++) {
+            (new \App\Shopify\Jobs\SyncShop($run->id))->handle(app(SyncEngine::class));
+        }
+        $this->assertSame('completed', $run->fresh()->status);
+        $this->assertSame(1, $run->fresh()->records);
+        $this->assertSame(6, Sale::count());
+        $report = app(CommerceReadService::class)->report($store->fresh(), ['include_test_orders' => '1']);
+        $this->assertSame('600.000000', $report['revenue'][0]['net_sales']);
+        Http::assertSentCount(8);
+    }
+
     public function test_shopify_is_opt_in_by_default(): void
     {
         $config = require config_path('shopify.php');
@@ -518,6 +675,9 @@ class ShopifyTest extends TestCase
         $metadata = ['id' => 'gid://shopify/Order/90', 'updatedAt' => '2026-11-01T10:00:00Z', 'createdAt' => '2026-10-20T10:00:00Z', 'processedAt' => null, 'test' => false, 'cancelledAt' => null, 'displayFinancialStatus' => 'PENDING'];
         $sale = fn ($id, $amount, $tax, $action) => ['id' => $id, 'lineType' => 'PRODUCT', 'actionType' => $action, 'totalAmount' => ['shopMoney' => ['amount' => $amount, 'currencyCode' => 'INR']], 'totalTaxAmount' => ['shopMoney' => ['amount' => $tax, 'currencyCode' => 'INR']], 'totalDiscountAmountBeforeTaxes' => ['shopMoney' => ['amount' => '0', 'currencyCode' => 'INR']]];
         Http::fake(function ($request) use ($metadata, $sale) {
+            if (str_contains($request['query'], 'OrderSnapshot')) {
+                return Http::response(['data' => ['order' => $metadata + ['agreements' => ['edges' => [['cursor' => 'agreement-end', 'node' => ['id' => 'agreement-one', 'happenedAt' => '2026-10-20T10:00:00Z', 'sales' => ['nodes' => [$sale('purchase', '120', '20', 'ORDER')], 'pageInfo' => ['hasNextPage' => true, 'endCursor' => 'sale-next']]]]], 'pageInfo' => ['hasNextPage' => false, 'endCursor' => 'agreement-end']]]]]);
+            }
             if (str_contains($request['query'], 'OrderIdentity')) {
                 return Http::response(['data' => ['order' => $metadata]]);
             }
@@ -527,7 +687,7 @@ class ShopifyTest extends TestCase
             if (str_contains($request['query'], 'AgreementSales')) {
                 $second = (((array) $request['variables'])['after'] ?? null) === 'sale-next';
 
-                return Http::response(['data' => ['order' => ['agreements' => ['nodes' => [['sales' => ['nodes' => [$second ? $sale('return', '-12', '-2', 'RETURN') : $sale('purchase', '120', '20', 'ORDER')], 'pageInfo' => ['hasNextPage' => ! $second, 'endCursor' => $second ? 'done' : 'sale-next']]]]]]]]);
+                return Http::response(['data' => ['order' => ['agreements' => ['nodes' => [['id' => 'agreement-one', 'sales' => ['nodes' => [$second ? $sale('return', '-12', '-2', 'RETURN') : $sale('purchase', '120', '20', 'ORDER')], 'pageInfo' => ['hasNextPage' => ! $second, 'endCursor' => $second ? 'done' : 'sale-next']]]]]]]]);
             }
             throw new \RuntimeException('Unexpected query');
         });
@@ -774,7 +934,9 @@ class ShopifyTest extends TestCase
                     $this->assertSame($merchant[$key], $agency[$key]);
                     $this->assertSame($merchant[$key], $summary[$key]);
                 }
-                if ($mode === '') $this->assertSame($development ? 1 : 0, $agency['orders']);
+                if ($mode === '') {
+                    $this->assertSame($development ? 1 : 0, $agency['orders']);
+                }
             }
         }
         foreach (['true', 'false', '2', '', 'null', '1&include_test_orders[]=0'] as $invalid) {

@@ -1,5 +1,56 @@
 # Implementation verification
 
+## Sync performance and connected-state update — 30 December 2026
+
+Local branch: `feature/shopify-sync-performance`. No deployment, Shopify CLI release,
+permission change, production URL change, or database migration is included.
+
+- Live read-only baseline: the verified development store
+  `sharkads-testing.myshopify.com` has three orders and is linked to agency client 15.
+  Recent incremental runs processed three records in 45–48 seconds.
+- The previous history pipeline bulk-exported IDs, then read each order, its
+  agreements, its sales, and its final revision separately. Every small step
+  required a new queue execution.
+- Incremental refresh now starts with cursor pagination instead of waiting for a
+  bulk export. Historical/reconciliation imports retain the bulk-ID export and
+  its cursor fallback. Timestamp search values are quoted; a live comparison
+  confirmed Shopify search warnings for the old unquoted syntax.
+- A bounded combined query reads order identity, the first five agreements, and
+  the first 20 sales per agreement. All remaining agreements/sales are paginated;
+  the final source-revision check is retained. The query was executed read-only
+  against the development store successfully.
+- A worker executes up to 50 checkpointed steps or a 20-second work slice before
+  yielding. An individual in-flight operation can extend that slice; the longest
+  configured operation is the 60-second export download, below the 90-second job
+  timeout when combined with the slice budget. Existing store locking, attempt
+  limits, backoff, throttle handling and generation checks remain in place.
+- Publishing an order snapshot, counting the record, and advancing its checkpoint
+  commit in one transaction. Regression coverage includes checkpoint-write failure,
+  changed source revisions, paginated agreements/sales, revocation, and duplicate
+  delivery of a completed job.
+- A simulated 1,000-order cursor import completes with correct order/sales totals
+  and 2,020 mocked API reads. This is correctness/request-count evidence, not a
+  measured Shopify network import time. The real 1,000-order benchmark remains
+  blocked: the Shopify connector grants `write_orders` but Shopify rejects
+  `orderCreate`; that mutation requires offline access. No test orders were created.
+  Use separate authorized development-store offline access rather than expanding
+  SharkAds' public `read_orders` scope. Shopify documents a five-orders-per-minute
+  development-store limit for `orderCreate` (at least 3h20m for 1,000 orders).
+- Agency linking is hidden for linked stores and restored when report polling
+  confirms unlinking. Successful linking clears the code; failed linking retains
+  it. The dashboard adds stage/count information and improves text readability.
+
+Validation: Shopify frontend tests/lint/build passed; desktop/mobile browser
+fixtures and link/unlink/progress checks passed. Laravel Shopify regression tests
+passed on SQLite and an isolated local MySQL database. The required Graphify
+rebuild was attempted; `npx graphify hook-rebuild` fails because the available npm
+package exposes no executable. No graph artifacts were changed.
+
+Live release gate: create 1,000 tagged synthetic test orders without customer
+notifications, real payments, inventory changes or fulfillment; record cold-history
+and subsequent incremental sync durations, reconcile counts/net merchandise sales,
+and verify the deployed dashboard on the development store before broad rollout.
+
 Local verification on 4 November 2026:
 
 | Check | Result |

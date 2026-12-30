@@ -11,7 +11,7 @@ use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
-/** One bounded API page or import operation per queue execution. */
+/** One checkpointed API page or import operation per step. */
 final class SyncEngine
 {
     public function __construct(private readonly GraphqlClient $api, private readonly OrderImporter $orders, private readonly SyncCoordinator $coordinator) {}
@@ -21,7 +21,9 @@ final class SyncEngine
         $install = $run->installation;
         $cp = $run->checkpoint ?? [];
         $stage = $run->stage;
-        $run->update(['status' => 'running']);
+        if ($run->status !== 'running') {
+            $run->update(['status' => 'running']);
+        }
         if (! in_array('read_orders', $install->scopes ?? [], true)) {
             throw new ShopifyException('orders_scope_required');
         }
@@ -44,7 +46,14 @@ final class SyncEngine
                 throw new ShopifyException('invalid_shop_timezone');
             }
             $install->store->update(['name' => $shop['name'], 'timezone' => $shop['ianaTimezone'], 'currency' => $shop['currencyCode'], 'is_development' => data_get($shop, 'plan.partnerDevelopment') === true]);
-            $filter = 'created_at:>='.$run->until_at->subDays(60)->toIso8601String().' '.($run->from_at ? 'updated_at:>='.$run->from_at->toIso8601String().' ' : '').'updated_at:<'.$run->until_at->toIso8601String();
+            $filter = $this->filter($run->until_at, $run->from_at);
+            // Small incremental windows can start immediately; a bulk export adds
+            // asynchronous preparation/polling even when no orders changed.
+            if ($run->kind === 'incremental') {
+                $run->update(['stage' => 'import', 'checkpoint' => ['mode' => 'cursor', 'cursor' => null, 'filter' => $filter]]);
+
+                return 0;
+            }
             $query = '{ orders(query:'.json_encode($filter).') { edges { node { id updatedAt } } } }';
             $data = $this->api->query($install, 'mutation Export($query: String!) { bulkOperationRunQuery(query: $query) { bulkOperation { id } userErrors { field message } } }', ['query' => $query]);
             if (! empty($data['bulkOperationRunQuery']['userErrors'])) {
@@ -169,37 +178,51 @@ final class SyncEngine
                 }
             }
         } elseif ($stage === 'order') {
-            $order = $this->api->query($install, file_get_contents(resource_path('shopify/2026-10/order.graphql')), ['id' => $cp['order_gid']])['order'] ?? null;
+            $order = $this->api->query($install, file_get_contents(resource_path('shopify/2026-10/order-snapshot.graphql')), ['id' => $cp['order_gid']])['order'] ?? null;
             if (! $order) {
                 throw new ShopifyException('order_unavailable');
             }
             $row = $this->orders->persist($install, $order, $run->id);
+            $connection = $order['agreements'] ?? null;
+            if (! $connection) {
+                throw new ShopifyException('agreements_unavailable');
+            }
+            unset($order['agreements']);
             $cp['order'] = $order;
             $cp['order_id'] = $row->id;
             $cp['snapshot'] = (string) Str::uuid();
-            $cp['agreement_cursor'] = null;
-            $stage = 'agreements';
+            $this->checkpointAgreements($cp, $connection, null);
+            $stage = 'sales';
         } elseif ($stage === 'agreements') {
             $connection = $this->api->query($install, file_get_contents(resource_path('shopify/2026-10/agreements.graphql')), ['id' => $cp['order_gid'], 'after' => $cp['agreement_cursor']])['order']['agreements'] ?? null;
             if (! $connection) {
                 throw new ShopifyException('agreements_unavailable');
             }
-            $previous = $cp['agreement_cursor'];
-            $cp['agreements'] = [];
-            foreach ($connection['edges'] as $edge) {
-                $cp['agreements'][] = $edge['node'] + ['before' => $previous];
-                $previous = $edge['cursor'];
-            }
-            $cp['agreements_next'] = $connection['pageInfo']['hasNextPage'];
-            $cp['agreement_cursor'] = $connection['pageInfo']['endCursor'];
-            $cp['sale_cursor'] = null;
+            $this->checkpointAgreements($cp, $connection, $cp['agreement_cursor']);
             $stage = 'sales';
         } elseif ($stage === 'sales') {
             if (empty($cp['agreements'])) {
                 $stage = $cp['agreements_next'] ? 'agreements' : 'finish_order';
             } else {
                 $agreement = $cp['agreements'][0];
-                $connection = $this->api->query($install, file_get_contents(resource_path('shopify/2026-10/sales.graphql')), ['id' => $cp['order_gid'], 'agreementAfter' => $agreement['before'], 'after' => $cp['sale_cursor']])['order']['agreements']['nodes'][0]['sales'] ?? null;
+                // The first sales page travels with the order/agreement read. Large
+                // agreements still use the existing fully paginated continuation.
+                $connection = $agreement['sales'] ?? null;
+                if ($connection === null) {
+                    $node = $this->api->query($install, file_get_contents(resource_path('shopify/2026-10/sales.graphql')), ['id' => $cp['order_gid'], 'agreementAfter' => $agreement['before'], 'after' => $cp['sale_cursor']])['order']['agreements']['nodes'][0] ?? null;
+                    if (($node['id'] ?? null) !== $agreement['id']) {
+                        if (! $node) {
+                            throw new ShopifyException('sales_unavailable');
+                        }
+                        // Agreement ordering changed while paginating. Reacquire
+                        // this order instead of attaching another agreement's sales.
+                        Sale::where('order_id', $cp['order_id'])->where('sync_key', $cp['snapshot'])->delete();
+                        $run->update(['stage' => 'order']);
+
+                        return 0;
+                    }
+                    $connection = $node['sales'] ?? null;
+                }
                 if (! $connection) {
                     throw new ShopifyException('sales_unavailable');
                 }
@@ -214,6 +237,7 @@ final class SyncEngine
                     Sale::updateOrCreate(['order_id' => $row->id, 'sync_key' => $cp['snapshot'], 'gid' => $sale['id']], $attributes);
                 }
                 if ($connection['pageInfo']['hasNextPage']) {
+                    unset($cp['agreements'][0]['sales']);
                     $cp['sale_cursor'] = $connection['pageInfo']['endCursor'];
                 } else {
                     array_shift($cp['agreements']);
@@ -229,7 +253,7 @@ final class SyncEngine
                 Sale::where('order_id', $cp['order_id'])->where('sync_key', $cp['snapshot'])->delete();
                 $stage = 'order';
             } else {
-                DB::transaction(function () use ($cp, $run, $install) {
+                DB::transaction(function () use (&$cp, $run, $install) {
                     $row = Order::whereKey($cp['order_id'])->lockForUpdate()->firstOrFail();
                     $freshInstall = $install->fresh();
                     if ($freshInstall->status !== 'active' || $freshInstall->generation !== $run->generation) {
@@ -244,10 +268,14 @@ final class SyncEngine
                         'cancelled_at' => $cp['order']['cancelledAt'] ?? null, 'deleted' => false,
                         'financial_status' => $cp['order']['displayFinancialStatus'] ?? null]);
                     Sale::where('order_id', $row->id)->where('sync_key', '!=', $cp['snapshot'])->delete();
+                    // Publishing a snapshot and advancing its checkpoint must commit
+                    // together, so a worker crash cannot count/finish this order twice.
+                    $run->increment('records');
+                    $this->finishCheckpointOrder($cp);
+                    $run->update(['stage' => 'import', 'checkpoint' => $cp]);
                 });
-                $run->increment('records');
-                $this->finishCheckpointOrder($cp);
-                $stage = 'import';
+
+                return 0;
             }
         } elseif ($stage === 'catchup') {
             if (is_file($this->path($run))) {
@@ -256,7 +284,7 @@ final class SyncEngine
             // Upper bound advances once; repeated jobs do not chase an ever-moving window.
             $from = $run->until_at->subMinutes(5);
             $until = now();
-            $cp = ['mode' => 'cursor', 'catching_up' => true, 'cursor' => null, 'filter' => 'created_at:>='.$until->subDays(60)->toIso8601String().' updated_at:>='.$from->toIso8601String().' updated_at:<'.$until->toIso8601String()];
+            $cp = ['mode' => 'cursor', 'catching_up' => true, 'cursor' => null, 'filter' => $this->filter($until, $from)];
             $run->until_at = $until;
             $stage = 'import';
         } elseif ($stage === 'complete') {
@@ -277,6 +305,25 @@ final class SyncEngine
         foreach (['order', 'order_gid', 'order_id', 'snapshot', 'agreements', 'agreements_next', 'agreement_cursor', 'sale_cursor', 'next_offset'] as $key) {
             unset($checkpoint[$key]);
         }
+    }
+
+    private function filter(\Carbon\CarbonImmutable $until, ?\Carbon\CarbonImmutable $from): string
+    {
+        return "created_at:>='".$until->subDays(60)->toIso8601String()."' "
+            .($from ? "updated_at:>='".$from->toIso8601String()."' " : '')
+            ."updated_at:<'".$until->toIso8601String()."'";
+    }
+
+    private function checkpointAgreements(array &$checkpoint, array $connection, ?string $previous): void
+    {
+        $checkpoint['agreements'] = [];
+        foreach ($connection['edges'] as $edge) {
+            $checkpoint['agreements'][] = $edge['node'] + ['before' => $previous];
+            $previous = $edge['cursor'];
+        }
+        $checkpoint['agreements_next'] = $connection['pageInfo']['hasNextPage'];
+        $checkpoint['agreement_cursor'] = $connection['pageInfo']['endCursor'];
+        $checkpoint['sale_cursor'] = null;
     }
 
     private function path(SyncRun $run): string
