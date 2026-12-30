@@ -1,0 +1,23 @@
+query OrderSnapshot($id: ID!) {
+  order(id: $id) {
+    id createdAt processedAt updatedAt test cancelledAt displayFinancialStatus
+    agreements(first: 5) {
+      edges {
+        cursor
+        node {
+          id happenedAt
+          sales(first: 20) {
+            nodes {
+              id actionType lineType
+              totalAmount { shopMoney { amount currencyCode } }
+              totalTaxAmount { shopMoney { amount currencyCode } }
+              totalDiscountAmountBeforeTaxes { shopMoney { amount currencyCode } }
+            }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}

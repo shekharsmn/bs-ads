@@ -108,3 +108,42 @@ it('refreshes on resume using the chosen mode', async () => {
   await act(async () => document.dispatchEvent(new Event('visibilitychange')))
   expect(merchantApi).toHaveBeenLastCalledWith('report?period=last_30_days&include_test_orders=1', expect.anything())
 })
+
+it('hides agency linking for a connected store and restores it after unlink on poll', async () => {
+  let clientId = 15
+  mockReports(() => report(false, { store: { name: 'Merchant store', timezone: 'Asia/Kolkata', client_id: clientId } }))
+  render(<App/>); await screen.findByText('75.00')
+  expect(screen.queryByText('Optional agency connection')).not.toBeInTheDocument()
+  clientId = null
+  await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+  expect(await screen.findByText('Optional agency connection')).toBeInTheDocument()
+})
+
+it('clears the linking code and hides the form only after a successful link', async () => {
+  let clientId = null, fail = true
+  mockReports(() => report(false, { store: { name: 'Merchant store', timezone: 'Asia/Kolkata', client_id: clientId } }))
+  const handler = merchantApi.getMockImplementation()
+  merchantApi.mockImplementation((path, options) => {
+    if (path !== 'link') return handler(path, options)
+    if (fail) return Promise.reject(new Error('Linking code expired'))
+    clientId = 15
+    return Promise.resolve()
+  })
+  render(<App/>); await screen.findByText('Optional agency connection')
+  fireEvent.change(screen.getByLabelText('Linking code'), { target: { value: 'a'.repeat(48) } })
+  fireEvent.click(screen.getByLabelText('I authorize this store to be linked using this code.'))
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm connection' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Linking code expired')
+  expect(screen.getByLabelText('Linking code')).toHaveValue('a'.repeat(48))
+  fail = false
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm connection' }))
+  await screen.findByText('Your store is connected to your agency.')
+  expect(screen.queryByText('Optional agency connection')).not.toBeInTheDocument()
+})
+
+it('shows the actual import stage and count without estimating a completion percentage', async () => {
+  mockReports(() => report(false, { connection: { status: 'active', run: { status: 'running', stage: 'poll', records: 0 } } }))
+  render(<App/>); await screen.findByText('Shopify is preparing your export')
+  expect(screen.getByRole('status')).toHaveTextContent('0 orders processed in this sync')
+  expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+})

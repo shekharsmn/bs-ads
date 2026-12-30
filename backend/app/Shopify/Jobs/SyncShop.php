@@ -46,7 +46,26 @@ final class SyncShop implements ShouldQueue
 
                 return;
             }
-            $delay = $engine->step($run);
+            // Checkpoint every step, but avoid a queue round trip for each local transition.
+            // The longest step is a 60-second export download. Together with this
+            // slice budget it remains below the 90-second job timeout and store lock.
+            $deadline = hrtime(true) + 20_000_000_000;
+            for ($steps = 0; $steps < 50; $steps++) {
+                $run->refresh();
+                if (! in_array($run->status, ['pending', 'running'], true)) {
+                    return;
+                }
+                $install->refresh();
+                if ($install->status !== 'active' || $install->generation !== $run->generation) {
+                    $run->update(['status' => 'cancelled', 'completed_at' => now()]);
+
+                    return;
+                }
+                $delay = $engine->step($run);
+                if ($delay > 0 || $run->status !== 'running' || hrtime(true) >= $deadline) {
+                    break;
+                }
+            }
             if ($run->fresh()->status === 'running') {
                 $next = self::dispatch($run->id);
                 if ($delay > 0) {

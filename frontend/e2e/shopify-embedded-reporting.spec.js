@@ -16,7 +16,8 @@ const report = included => ({
   definitions: { orders: 'Non-cancelled placed orders include unpaid/COD.', revenue: 'Net merchandise sales exclude taxes and shipping.' },
 })
 
-async function openEmbedded(page, { expireFirstRead = false } = {}) {
+async function openEmbedded(page, { expireFirstRead = false, linked = true, syncing = false } = {}) {
+  const state = { linked, syncing }
   const manifest = JSON.parse(await readFile(path.join(assets, 'manifest.json'), 'utf8'))['src/main.jsx']
   await page.route('**/shopify/assets/*', async route => {
     const file = path.basename(new URL(route.request().url()).pathname)
@@ -31,10 +32,18 @@ async function openEmbedded(page, { expireFirstRead = false } = {}) {
       expired = true
       return route.fulfill({ status: 401, headers: { 'X-Shopify-Token-Expired': '1' }, json: { message: 'invalid_identity' } })
     }
-    return route.fulfill({ json: url.pathname.endsWith('/session') ? {} : url.pathname.endsWith('/privacy') ? [] : report(url.searchParams.get('include_test_orders') === '1') })
+    if (url.pathname.endsWith('/link')) {
+      state.linked = true
+      return route.fulfill({ status: 204 })
+    }
+    const data = report(url.searchParams.get('include_test_orders') === '1')
+    data.store.client_id = state.linked ? 15 : null
+    if (state.syncing) data.connection.run = { status: 'running', stage: 'order', records: 789 }
+    return route.fulfill({ json: url.pathname.endsWith('/session') ? { registration: { distribution: 'public' } } : url.pathname.endsWith('/privacy') ? [] : data })
   })
   await page.goto('/embedded-preview')
   await expect(page.getByRole('heading', { name: 'SharkAds Testing' })).toBeVisible()
+  return state
 }
 
 test('merchant can reconcile both modes and recover a short-lived expired identity', async ({ page }) => {
@@ -69,4 +78,20 @@ test('currency rows and controls fit a narrow embedded dashboard', async ({ page
   await page.getByRole('checkbox', { name: 'Include test orders' }).check()
   await expect(page.getByText('Test orders included', { exact: true })).toBeVisible()
   await page.screenshot({ path: 'test-results/shopify-reporting-mobile.png', fullPage: true })
+})
+
+test('shows sync progress and only offers agency linking while the store is unlinked', async ({ page }) => {
+  const state = await openEmbedded(page, { syncing: true, linked: false })
+  await expect(page.getByRole('heading', { name: 'Importing orders and sales' })).toBeVisible()
+  await expect(page.getByRole('status')).toContainText('789 orders processed in this sync')
+  await expect(page.getByRole('heading', { name: 'Optional agency connection' })).toBeVisible()
+  await page.getByLabel('Linking code').fill('a'.repeat(48))
+  await page.getByLabel('I authorize this store to be linked using this code.').check()
+  await page.getByRole('button', { name: 'Confirm connection' }).click()
+  await expect(page.getByRole('heading', { name: 'Optional agency connection' })).toHaveCount(0)
+  await page.screenshot({ path: 'test-results/shopify-sync-desktop.png', fullPage: true })
+  state.linked = false
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.getByRole('heading', { name: 'Optional agency connection' })).toBeVisible()
+  await expect(page.getByLabel('Linking code')).toBeEmpty()
 })

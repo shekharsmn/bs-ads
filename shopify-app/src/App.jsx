@@ -21,6 +21,7 @@ export default function App() {
   const [confirm, setConfirm] = useState(false)
   const [privacy, setPrivacy] = useState([])
   const [registration, setRegistration] = useState(null)
+  const [linked, setLinked] = useState(false)
   const query = new URLSearchParams({ period, ...(period === 'custom' ? dates : {}), ...(includeTest === null ? {} : { include_test_orders: includeTest ? '1' : '0' }) }).toString()
   const datesReady = period !== 'custom' || Boolean(dates.from && dates.to)
   useEffect(() => {
@@ -40,7 +41,7 @@ export default function App() {
       fetching = true
       try {
         const data = await merchantApi(`report?${query}`, { signal: controller.signal })
-        if (active) { setReport(data); setReportQuery(query); setReportError('') }
+        if (active) { setReport(data); setLinked(Boolean(data.store.client_id)); setReportQuery(query); setReportError('') }
       } catch (e) {
         if (active && e.name !== 'AbortError') setReportError(e.message)
       } finally {
@@ -64,7 +65,15 @@ export default function App() {
   }, [ready])
   const action = async (path, body) => {
     setBusy(true); setError('')
-    try { await merchantApi(path, { method: 'POST', body: JSON.stringify(body || {}) }); setMessage(path === 'disconnect' ? 'Synchronization stopped. You can uninstall SharkAds in Shopify settings.' : 'Request accepted.'); if (path === 'disconnect') setReady(false); else if (path === 'refresh') setRetry(value => value + 1) }
+    try {
+      await merchantApi(path, { method: 'POST', body: JSON.stringify(body || {}) })
+      setMessage(path === 'disconnect' ? 'Synchronization stopped. You can uninstall SharkAds in Shopify settings.' : path === 'link' ? 'Your store is connected to your agency.' : 'Refresh requested. Progress will appear below.')
+      if (path === 'disconnect') setReady(false)
+      else {
+        if (path === 'link') { setLinked(true); setLinkToken(''); setConfirm(false) }
+        setRetry(value => value + 1)
+      }
+    }
     catch (e) { setError(e.message) }
     finally { setBusy(false) }
   }
@@ -77,6 +86,7 @@ export default function App() {
   const run = report?.connection?.run
   const syncActive = run && ['pending', 'running'].includes(run.status)
   const syncLabel = run?.status === 'failed' ? 'Sync failed' : run?.status === 'cancelled' ? 'Sync stopped' : syncActive ? 'Syncing…' : run?.stage === 'done' ? 'Up to date' : 'Waiting for import'
+  const syncDetail = ({ start: 'Preparing your import', poll: 'Shopify is preparing your export', download: 'Downloading your export', catchup: 'Checking for recent changes', complete: 'Finishing your import' })[run?.stage] || 'Importing orders and sales'
   return <s-page heading="Store performance">
     <main className="shop-page">
       <header className="shop-header">
@@ -94,6 +104,7 @@ export default function App() {
       {!report && !error && !reportError && <div className="shop-loading" role="status"><span/>Connecting to your store…</div>}
       {selectionChanged && !reportError && <p className="shop-report-status" role="status">{datesReady ? 'Updating figures…' : 'Choose both dates to update the figures.'}</p>}
       {report && <>
+        {syncActive && <section className="shop-sync-banner" role="status" aria-live="polite"><span className="shop-sync-indicator" aria-hidden="true"/><div><h2>{syncDetail}</h2><p>{new Intl.NumberFormat('en-IN').format(run.records || 0)} orders processed in this sync. Figures update automatically as orders are imported.</p></div></section>}
         <section className="shop-metrics" aria-label="Store metrics" aria-busy={selectionChanged && reportLoading} data-updating={selectionChanged}>
           <article className="shop-metric"><span className="shop-metric-label">Orders</span><strong>{report.orders}</strong><span className="shop-order-mode" data-included={reportIncludesTest}>{reportIncludesTest ? 'Test orders included' : report.order_counts?.excluded_test > 0 ? `${report.order_counts.excluded_test} test ${report.order_counts.excluded_test === 1 ? 'order' : 'orders'} excluded from count` : 'Test orders excluded'}</span><span className="shop-metric-range">{report.range.from} – {report.range.to}</span></article>
           <article className="shop-metric shop-revenue"><span className="shop-metric-label">Net sales</span>{report.revenue.length ? <CurrencyRows entries={report.revenue.map(block => [block.currency, block.net_sales])}/> : <span className="shop-no-sales">No captured sales in this range.</span>}<span className="shop-metric-range">{report.store.timezone}</span></article>
@@ -119,7 +130,7 @@ export default function App() {
             const link = document.createElement('a'); link.href = url; link.download = 'shopify-data.json'; link.click(); URL.revokeObjectURL(url)
           } catch (e) { setError(e.message) }
         }}>Download data export</button>}</div>)}</div></section>}
-        {registration?.distribution === 'public' && <section className="shop-card"><header className="shop-card-head"><h2>Optional agency connection</h2></header><div className="shop-link-form"><label><span>Linking code</span><input value={linkToken} onChange={e => setLinkToken(e.target.value)} autoComplete="off"/></label><label className="shop-check"><input type="checkbox" checked={confirm} onChange={e => setConfirm(e.target.checked)}/>I authorize this store to be linked using this code.</label><button className="shop-button shop-primary" disabled={!confirm || linkToken.length !== 48 || busy} onClick={() => action('link', { token: linkToken, confirm })}>Confirm connection</button></div></section>}
+        {registration?.distribution === 'public' && !linked && <section className="shop-card"><header className="shop-card-head"><h2>Optional agency connection</h2></header><div className="shop-link-form"><p className="shop-link-description">Already working with Brandshark? Enter the code your agency provided to share this store’s reporting. Your store dashboard works without this connection.</p><label><span>Linking code</span><input value={linkToken} onChange={e => setLinkToken(e.target.value.trim())} autoComplete="off"/></label><label className="shop-check"><input type="checkbox" checked={confirm} onChange={e => setConfirm(e.target.checked)}/>I authorize this store to be linked using this code.</label><button className="shop-button shop-primary" disabled={!confirm || linkToken.length !== 48 || busy} onClick={() => action('link', { token: linkToken, confirm })}>Confirm connection</button></div></section>}
       </>}
       <footer className="shop-footer"><div><a href="/privacy-policy" target="_blank" rel="noreferrer">Privacy policy</a><a href="mailto:design@brandshark.com">Get help</a></div><button className="shop-stop" disabled={!ready || busy} onClick={() => { if (window.confirm('Stop synchronization for this store?')) action('disconnect') }}>Stop synchronization</button></footer>
     </main>
